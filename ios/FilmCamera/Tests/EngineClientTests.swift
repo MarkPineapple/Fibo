@@ -24,6 +24,21 @@ private final class MainThreadRenderGate: @unchecked Sendable {
     func markFinished() { lock.lock(); finished = true; lock.unlock() }
 }
 
+private final class InvocationProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+
+    @discardableResult
+    func mark() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        value += 1
+        return value
+    }
+}
+
+private enum RenderTestError: Error { case timeout }
+
 @MainActor
 final class EngineClientTests: XCTestCase {
     func testFullRenderReturnsOpaqueP3AndDoesNotBlockMain() async throws {
@@ -62,5 +77,94 @@ final class EngineClientTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(rendered.metrics.rowStridePixels, image.width)
         XCTAssertGreaterThan(rendered.metrics.peakFootprint, 0)
         XCTAssertGreaterThan(rendered.metrics.engineHeldBytes, 0)
+    }
+
+    func testCancelBeforeQueuedWorkStartsIsOperationScoped() async throws {
+        let fixture = try FixtureImages.displayP3HEIC12MP()
+        defer { try? FileManager.default.removeItem(at: fixture.deletingLastPathComponent()) }
+        let source = try FixtureSources.make(url: fixture)
+        let engine = try await Task.detached { try EngineClient(bundle: .main) }.value
+        let registrations = InvocationProbe()
+        let starts = InvocationProbe()
+        let gate = MainThreadRenderGate()
+        defer { gate.placeMainMarker() }
+        engine.operationRegisteredForTesting = { registrations.mark() }
+        engine.engineWorkStartedForTesting = {
+            if starts.mark() == 1 { gate.holdEngineQueueUntilMainMarker() }
+        }
+        let first = Task.detached { try await engine.render(source) }
+        try await waitUntil { gate.hasEntered }
+        let second = Task.detached { try await engine.render(source) }
+        try await waitUntil { registrations.count == 2 }
+        engine.cancel()
+        gate.placeMainMarker()
+        _ = try await first.value
+        try await expectCancelled(second)
+        let next = try await engine.render(source)
+        XCTAssertEqual(next.image.width, source.width)
+        XCTAssertEqual(next.image.height, source.height)
+    }
+
+    func testCancelAtWorkStartStopsBeforeDecode() async throws {
+        let fixture = try FixtureImages.displayP3HEIC12MP()
+        defer { try? FileManager.default.removeItem(at: fixture.deletingLastPathComponent()) }
+        let source = try FixtureSources.make(url: fixture)
+        let engine = try await Task.detached { try EngineClient(bundle: .main) }.value
+        let gate = MainThreadRenderGate()
+        defer { gate.placeMainMarker() }
+        engine.engineWorkStartedForTesting = { gate.holdEngineQueueUntilMainMarker() }
+        let render = Task.detached { try await engine.render(source) }
+        try await waitUntil { gate.hasEntered }
+        engine.cancel()
+        gate.placeMainMarker()
+        try await expectCancelled(render)
+    }
+
+    func testRepeatedCancelAfterOpenCancelsFullRender() async throws {
+        let fixture = try FixtureImages.displayP3HEIC12MP()
+        defer { try? FileManager.default.removeItem(at: fixture.deletingLastPathComponent()) }
+        let source = try FixtureSources.make(url: fixture)
+        let engine = try await Task.detached { try EngineClient(bundle: .main) }.value
+        let gate = MainThreadRenderGate()
+        defer { gate.placeMainMarker() }
+        engine.engineRenderStartedForTesting = { gate.holdEngineQueueUntilMainMarker() }
+        let render = Task.detached { try await engine.render(source) }
+        try await waitUntil { gate.hasEntered }
+        engine.cancel()
+        engine.cancel()
+        gate.placeMainMarker()
+        try await expectCancelled(render)
+    }
+
+    func testCancelAfterOutputTransformDiscardsResult() async throws {
+        let fixture = try FixtureImages.displayP3HEIC12MP()
+        defer { try? FileManager.default.removeItem(at: fixture.deletingLastPathComponent()) }
+        let source = try FixtureSources.make(url: fixture)
+        let engine = try await Task.detached { try EngineClient(bundle: .main) }.value
+        let gate = MainThreadRenderGate()
+        defer { gate.placeMainMarker() }
+        engine.outputTransformFinishedForTesting = { gate.holdEngineQueueUntilMainMarker() }
+        let render = Task.detached { try await engine.render(source) }
+        try await waitUntil { gate.hasEntered }
+        engine.cancel()
+        gate.placeMainMarker()
+        try await expectCancelled(render)
+    }
+
+    private func waitUntil(_ condition: @escaping () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition() && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        guard condition() else { throw RenderTestError.timeout }
+    }
+
+    private func expectCancelled(_ render: Task<RenderedPhoto, Error>) async throws {
+        do {
+            _ = try await render.value
+            XCTFail("expected the operation to be cancelled")
+        } catch EngineError.cancelled {
+            // The selected operation alone was cancelled.
+        }
     }
 }

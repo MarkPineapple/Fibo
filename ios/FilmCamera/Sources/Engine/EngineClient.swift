@@ -9,10 +9,14 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
     private let transformer: OutputTransformer
     private let work = DispatchQueue(label: "org.spektralab.ios.FilmCamera.engine", qos: .userInitiated)
     private let lock = NSLock()
-    private var cancelRequested = false
-    private var inFlight: OpaquePointer?
+    private var currentOperation: UUID?
+    private var cancelledOperations = Set<UUID>()
+    private var inFlight: (operation: UUID, session: OpaquePointer)?
 #if DEBUG
+    var operationRegisteredForTesting: (@Sendable () -> Void)?
     var engineWorkStartedForTesting: (@Sendable () -> Void)?
+    var engineRenderStartedForTesting: (@Sendable () -> Void)?
+    var outputTransformFinishedForTesting: (@Sendable () -> Void)?
 #endif
 
     init(bundle: Bundle = .main) throws {
@@ -27,43 +31,63 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
         self.engine = engine
         self.device = device
         decoder = PhotoDecoder(device: device)
-        transformer = try OutputTransformer(device: device)
+        do {
+            transformer = try OutputTransformer(device: device)
+        } catch {
+            spk_engine_destroy(engine)
+            throw error
+        }
     }
 
     deinit { spk_engine_destroy(engine) }
 
     func render(_ source: CapturedSource) async throws -> RenderedPhoto {
-        try await withCheckedThrowingContinuation { continuation in
+        let operation = UUID()
+        lock.lock()
+        currentOperation = operation
+        lock.unlock()
+#if DEBUG
+        operationRegisteredForTesting?()
+#endif
+        return try await withCheckedThrowingContinuation { continuation in
             work.async {
-                continuation.resume(with: Result { try autoreleasepool { try self.renderOnQueue(source) } })
+                continuation.resume(with: Result {
+                    try autoreleasepool { try self.renderOnQueue(source, operation: operation) }
+                })
             }
         }
     }
 
     func cancel() {
-        lock.lock()
-        cancelRequested = true
-        let session = inFlight
-        lock.unlock()
-        if let session { spk_cancel(session, nil) }
+        lock.lock(); defer { lock.unlock() }
+        guard let operation = currentOperation else { return }
+        cancelledOperations.insert(operation)
+        if let inFlight, inFlight.operation == operation {
+            spk_cancel(inFlight.session, nil)
+        }
     }
 
-    private func renderOnQueue(_ source: CapturedSource) throws -> RenderedPhoto {
-        lock.lock(); cancelRequested = false; lock.unlock()
+    private func renderOnQueue(_ source: CapturedSource, operation: UUID) throws -> RenderedPhoto {
+        defer { finish(operation) }
+        try throwIfCancelled(operation)
 #if DEBUG
         engineWorkStartedForTesting?()
 #endif
-        let watch = RenderWatch { [weak self] in self?.repeatCancel() }
-        defer { watch.stop() }
+        try throwIfCancelled(operation)
+        let watch = RenderWatch { [weak self] in self?.repeatCancel(operation) }
+        var watchNeedsStop = true
+        defer { if watchNeedsStop { watch.stop() } }
         var decoded: DecodedFrame?
         var sessionToRelease: OpaquePointer?
         do {
-            decoded = try decoder.decode(source.url, cancelled: isCancelled)
+            try throwIfCancelled(operation)
+            decoded = try decoder.decode(source.url, cancelled: { self.isCancelled(operation) })
             let wire = try Daylight250D.wire(settings: source.settings, grainSeed: source.grainSeed)
             var image = spk_device_image(
                 buffer: Unmanaged.passUnretained(decoded!.buffer).toOpaque(),
                 width: UInt32(decoded!.size.width), height: UInt32(decoded!.size.height), channels: 4)
             var openReply: UnsafeMutablePointer<CChar>?
+            try throwIfCancelled(operation)
             sessionToRelease = spk_open_device(engine, &image, wire, &openReply)
             if let openReply {
                 let reply = String(cString: openReply)
@@ -72,11 +96,13 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
             }
             guard let session = sessionToRelease else { throw EngineError.failed(String(cString: spk_last_error(engine))) }
             decoded = nil
-            lock.lock(); inFlight = session; let alreadyCancelled = cancelRequested; lock.unlock()
-            if alreadyCancelled { spk_cancel(session, nil) }
+            setInFlight(operation, session)
+#if DEBUG
+            engineRenderStartedForTesting?()
+#endif
             var result = spk_result()
             let status = spk_render(session, "full", &result)
-            lock.lock(); inFlight = nil; lock.unlock()
+            setInFlight(nil, nil)
             guard status == SPK_OK, let texturePointer = result.texture, let rgba = result.rgba16 else {
                 spk_result_free(&result)
                 if status == SPK_ERR_CANCELLED { throw EngineError.cancelled }
@@ -98,15 +124,20 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
             let pixels = RenderedPixels(texture: texture, rgba16: rgba, size: PixelSize(width: width, height: height),
                                         rowStridePixels: stride)
             let image = try transformer.image(pixels, to: .displayP3, depth: .eight, fetch: outputTransform)
-            if isCancelled() { throw EngineError.cancelled }
-            guard watch.peak > 0 else { throw EngineError.failed("phys_footprint could not be read") }
+#if DEBUG
+            outputTransformFinishedForTesting?()
+#endif
+            try throwIfCancelled(operation)
+            let peak = watch.stop()
+            watchNeedsStop = false
+            guard peak > 0 else { throw EngineError.failed("phys_footprint could not be read") }
             let metrics = RenderMetrics(rowStridePixels: stride, engineMilliseconds: result.elapsed_ms,
-                                        peakFootprint: watch.peak, engineHeldBytes: Self.memoryBytes(engine))
+                                        peakFootprint: peak, engineHeldBytes: Self.memoryBytes(engine))
             spk_trim_pool(engine, 0)
             return RenderedPhoto(image: image, metrics: metrics)
         } catch {
+            setInFlight(nil, nil)
             if let session = sessionToRelease {
-                lock.lock(); inFlight = nil; lock.unlock()
                 spk_session_release(session)
             }
             spk_trim_pool(engine, 0)
@@ -114,10 +145,36 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
         }
     }
 
-    private func isCancelled() -> Bool { lock.lock(); defer { lock.unlock() }; return cancelRequested }
-    private func repeatCancel() {
-        lock.lock(); let requested = cancelRequested; let session = inFlight; lock.unlock()
-        if requested, let session { spk_cancel(session, nil) }
+    private func isCancelled(_ operation: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelledOperations.contains(operation)
+    }
+
+    private func throwIfCancelled(_ operation: UUID) throws {
+        if isCancelled(operation) { throw EngineError.cancelled }
+    }
+
+    private func setInFlight(_ operation: UUID?, _ session: OpaquePointer?) {
+        lock.lock(); defer { lock.unlock() }
+        if let operation, let session {
+            inFlight = (operation, session)
+            if cancelledOperations.contains(operation) { spk_cancel(session, nil) }
+        } else {
+            inFlight = nil
+        }
+    }
+
+    private func repeatCancel(_ operation: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        if cancelledOperations.contains(operation), let inFlight, inFlight.operation == operation {
+            spk_cancel(inFlight.session, nil)
+        }
+    }
+
+    private func finish(_ operation: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        cancelledOperations.remove(operation)
+        if currentOperation == operation { currentOperation = nil }
     }
 
     private func outputTransform(_ source: String, _ target: String, _ compression: String?) throws -> OutputTransformData {
@@ -182,8 +239,6 @@ private final class RenderWatch {
     private let ended = DispatchSemaphore(value: 0)
     private var joined = false
 
-    var peak: UInt64 { lock.lock(); defer { lock.unlock() }; return maximum }
-
     init(tick: @escaping () -> Void) {
         maximum = Self.footprint()
         let thread = Thread { [self] in
@@ -208,10 +263,13 @@ private final class RenderWatch {
         lock.lock(); maximum = max(maximum, current); lock.unlock()
     }
 
-    func stop() {
-        sample()
+    @discardableResult
+    func stop() -> UInt64 {
         lock.lock(); running = false; lock.unlock()
         if !joined { ended.wait(); joined = true }
+        sample()
+        lock.lock(); defer { lock.unlock() }
+        return maximum
     }
 
     private static func footprint() -> UInt64 {
