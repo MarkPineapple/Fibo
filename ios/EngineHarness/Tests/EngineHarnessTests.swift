@@ -10,8 +10,9 @@ final class EngineHarnessTests: XCTestCase {
         let resources = Bundle(for: Self.self).resourceURL?
             .appendingPathComponent("EngineResources")
         let directory = try XCTUnwrap(resources)
-        XCTAssertTrue(FileManager.default.fileExists(
-            atPath: directory.appendingPathComponent("spektralab.metallib").path))
+        let metallibURL = directory.appendingPathComponent("spektralab.metallib")
+        let metallibData = try Data(contentsOf: metallibURL)
+        XCTAssertFalse(metallibData.isEmpty, metallibURL.path)
         let engine = try XCTUnwrap(spk_engine_create(
             directory.path,
             Unmanaged.passUnretained(device).toOpaque()))
@@ -39,7 +40,8 @@ final class EngineHarnessTests: XCTestCase {
                 let url = bundle
                     .appendingPathComponent("EngineResources/Licenses")
                     .appendingPathComponent(name)
-                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), url.path)
+                let licenseData = try Data(contentsOf: url)
+                XCTAssertFalse(licenseData.isEmpty, url.path)
             }
         }
     }
