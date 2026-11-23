@@ -95,6 +95,9 @@ class EngineHarnessContractTests(unittest.TestCase):
             "metadata.floatTolerance.isFinite",
             "metadata.countTolerance.isFinite",
             "metadata.countOutlierFraction.isFinite",
+            "metadata.floatTolerance == 3e-5",
+            "metadata.countTolerance == 1.0",
+            "metadata.countOutlierFraction == 1e-5",
             "isSHA256(metadata.inputSha256)",
             "isSHA256(metadata.referenceSha256)",
         ):
@@ -114,16 +117,35 @@ class EngineHarnessContractTests(unittest.TestCase):
             self.assertIn(token, compact(self.reference))
         self.assertNotIn('#"{\\"grain_active', self.reference)
 
-    def test_open_reply_validates_output_space_before_deferred_free(self):
-        validate = function_body(self.source, "validateOpenReply")
-        for token in ("JSONSerialization.jsonObject", 'reply["output_color_space"]',
-                      "metadata.outputColorSpace", "XCTFail", "throw",
-                      "defer { spk_string_free(openReply) }"):
-            self.assertIn(token, compact(validate))
+    def test_open_reply_ownership_error_priority_and_nested_output_space(self):
+        validate = compact(function_body(self.source, "validateOpenReply"))
+        for token in ("JSONSerialization.jsonObject", 'reply["params"]',
+                      'params["output_color_space"]', "metadata.outputColorSpace",
+                      "XCTFail", "throw"):
+            self.assertIn(token, validate)
+        self.assertNotIn('reply["output_color_space"]', validate)
+        self.assertNotIn("spk_string_free", validate)
         self.assertLess(validate.index("JSONSerialization.jsonObject"),
                         validate.index("metadata.outputColorSpace"))
-        self.assertIn("validateOpenReply(openReply, metadata: metadata)", compact(self.reference))
-        self.assertLess(self.reference.index("validateOpenReply"), self.reference.index("spk_render"))
+
+        reference = compact(self.reference)
+        free = "defer { if let openReply { spk_string_free(openReply) } }"
+        self.assertIn(free, reference)
+        self.assertEqual(reference.count("spk_string_free(openReply)"), 1)
+        self.assertIn(
+            "session = spk_open(engine, &image, delta, &openReply) } " + free,
+            reference,
+        )
+        opened = reference.index("session = spk_open")
+        released = reference.index(free)
+        session_guard = reference.index("guard let openedSession = session")
+        engine_error = reference.index("spk_last_error", session_guard)
+        validated = reference.index("validateOpenReply(openReply, metadata: metadata)")
+        self.assertLess(opened, released)
+        self.assertLess(released, session_guard)
+        self.assertLess(session_guard, engine_error)
+        self.assertLess(engine_error, validated)
+        self.assertLess(validated, reference.index("spk_render"))
 
 
 if __name__ == "__main__":

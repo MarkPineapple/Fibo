@@ -93,11 +93,11 @@ final class EngineHarnessTests: XCTestCase {
         _ openReply: UnsafeMutablePointer<CChar>?, metadata: ReferenceMetadata
     ) throws {
         let openReply = try XCTUnwrap(openReply)
-        defer { spk_string_free(openReply) }
         let data = Data(String(cString: openReply).utf8)
         let object = try JSONSerialization.jsonObject(with: data)
         let reply = try XCTUnwrap(object as? [String: Any])
-        let actual = try XCTUnwrap(reply["output_color_space"] as? String)
+        let params = try XCTUnwrap(reply["params"] as? [String: Any])
+        let actual = try XCTUnwrap(params["output_color_space"] as? String)
         guard actual == metadata.outputColorSpace else {
             let message = "open output_color_space \(actual) != \(metadata.outputColorSpace)"
             XCTFail(message)
@@ -120,11 +120,10 @@ final class EngineHarnessTests: XCTestCase {
             XCTFail("invalid reference_864.json fixture contract")
             return
         }
-        guard metadata.floatTolerance.isFinite, metadata.floatTolerance >= 0,
-              metadata.countTolerance.isFinite, metadata.countTolerance >= 0,
-              metadata.countOutlierFraction.isFinite,
-              metadata.countOutlierFraction >= 0, metadata.countOutlierFraction <= 1 else {
-            XCTFail("invalid reference tolerances")
+        guard metadata.floatTolerance.isFinite, metadata.floatTolerance == 3e-5,
+              metadata.countTolerance.isFinite, metadata.countTolerance == 1.0,
+              metadata.countOutlierFraction.isFinite, metadata.countOutlierFraction == 1e-5 else {
+            XCTFail("reference tolerances differ from the approved comparison contract")
             return
         }
         guard isSHA256(metadata.inputSha256), isSHA256(metadata.referenceSha256) else {
@@ -167,13 +166,16 @@ final class EngineHarnessTests: XCTestCase {
                 session = spk_open(engine, &image, delta, &openReply)
             }
             defer {
+                if let openReply { spk_string_free(openReply) }
+            }
+            defer {
                 if let session { spk_session_release(session) }
             }
-            try validateOpenReply(openReply, metadata: metadata)
             guard let openedSession = session else {
                 XCTFail(spk_last_error(engine).map { String(cString: $0) } ?? "engine call failed")
                 return
             }
+            try validateOpenReply(openReply, metadata: metadata)
 
             var result = spk_result()
             let status = spk_render(openedSession, "full", &result)

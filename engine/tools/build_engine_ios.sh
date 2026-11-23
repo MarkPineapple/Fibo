@@ -31,8 +31,8 @@ fi
 source_names=()
 for src in "${sources[@]}"; do
   name=$(basename "$src" .cpp)
-  for previous in "${source_names[@]}"; do
-    if [[ "$previous" == "$name" ]]; then
+  for ((index = 0; index < ${#source_names[@]}; index++)); do
+    if [[ "${source_names[$index]}" == "$name" ]]; then
       echo "build_engine_ios.sh: duplicate source basename '$name.cpp' would overwrite objects" >&2
       exit 1
     fi
