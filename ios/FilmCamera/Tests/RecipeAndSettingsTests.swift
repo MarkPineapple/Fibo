@@ -35,4 +35,29 @@ final class RecipeAndSettingsTests: XCTestCase {
         let second = SettingsStore(defaults: defaults)
         XCTAssertEqual(second.settings, CaptureSettings(exposureCompensationEV: 2, grainEnabled: false, halationEnabled: false))
     }
+
+    func testNonFiniteExposureDefaultsToZeroAndPersistsAfterUpdate() throws {
+        for value in [Double.nan, Double.infinity, -Double.infinity] {
+            XCTAssertEqual(CaptureSettings(exposureCompensationEV: value).exposureCompensationEV, 0)
+            let name = "FilmCameraTests.Settings.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let first = SettingsStore(defaults: defaults)
+            first.update(exposureCompensationEV: value, grainEnabled: false, halationEnabled: false)
+            XCTAssertEqual(first.settings.exposureCompensationEV, 0)
+            let second = SettingsStore(defaults: defaults)
+            XCTAssertEqual(second.settings, CaptureSettings(exposureCompensationEV: 0, grainEnabled: false, halationEnabled: false))
+        }
+    }
+
+    func testNegativeExposureIsClampedAndPersisted() throws {
+        let name = "FilmCameraTests.Settings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let first = SettingsStore(defaults: defaults)
+        first.update(exposureCompensationEV: -9, grainEnabled: false, halationEnabled: false)
+        XCTAssertEqual(first.settings.exposureCompensationEV, -2.0)
+        let second = SettingsStore(defaults: defaults)
+        XCTAssertEqual(second.settings, CaptureSettings(exposureCompensationEV: -2, grainEnabled: false, halationEnabled: false))
+    }
 }

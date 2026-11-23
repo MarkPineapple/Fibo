@@ -34,6 +34,18 @@ class SourceContractTests(unittest.TestCase):
                      "glare_active", "grain_seed", "input_cctf_decoding"]:
             self.assertIn(name, used)
 
+    def test_settings_normalize_non_finite_exposure_before_persistence(self):
+        text = (HERE / "Sources/Model/CaptureSettings.swift").read_text(encoding="utf-8")
+        self.assertRegex(
+            text,
+            r"exposureCompensationEV\.isFinite\s*\?\s*exposureCompensationEV\s*:\s*0")
+        self.assertIn("min(max(finiteExposureCompensationEV, -2), 2)", text)
+        self.assertRegex(
+            text,
+            re.compile(r"init\(from decoder: Decoder\) throws.*?self\.init\(exposureCompensationEV:", re.S))
+        self.assertNotIn("try! JSONEncoder().encode(settings)", text)
+        self.assertIn("try? JSONEncoder().encode(settings)", text)
+
     def test_no_preview_or_raw_shortcuts(self):
         sources = "\n".join(p.read_text(encoding="utf-8") for p in (HERE / "Sources").rglob("*.swift"))
         for forbidden in ["CVMetalTextureCache", "CIRAWFilter", "isProRAWEnabled", "captureVideo"]:

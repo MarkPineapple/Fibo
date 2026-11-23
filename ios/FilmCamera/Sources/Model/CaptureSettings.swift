@@ -7,7 +7,8 @@ struct CaptureSettings: Codable, Equatable, Sendable {
     var halationEnabled: Bool
 
     init(exposureCompensationEV: Double = 0, grainEnabled: Bool = true, halationEnabled: Bool = true) {
-        self.exposureCompensationEV = min(max(exposureCompensationEV, -2), 2)
+        let finiteExposureCompensationEV = exposureCompensationEV.isFinite ? exposureCompensationEV : 0
+        self.exposureCompensationEV = min(max(finiteExposureCompensationEV, -2), 2)
         self.grainEnabled = grainEnabled
         self.halationEnabled = halationEnabled
     }
@@ -46,7 +47,8 @@ final class SettingsStore {
             exposureCompensationEV: exposureCompensationEV ?? settings.exposureCompensationEV,
             grainEnabled: grainEnabled ?? settings.grainEnabled,
             halationEnabled: halationEnabled ?? settings.halationEnabled)
-        let data = try! JSONEncoder().encode(settings)
-        defaults.set(data, forKey: key)
+        if let data = try? JSONEncoder().encode(settings) {
+            defaults.set(data, forKey: key)
+        }
     }
 }
