@@ -8,7 +8,7 @@ enum CaptureError: Error, Equatable {
 
 struct CapturedSource: Codable, Equatable, Sendable {
     let id: UUID
-    let url: URL
+    var url: URL
     let settings: CaptureSettings
     let grainSeed: Int
     let codec: String
