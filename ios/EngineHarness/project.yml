@@ -28,6 +28,9 @@ targets:
       - path: ../build/engine-iphoneos/EngineResources
         type: folder
         buildPhase: resources
+      - path: Fixtures
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: EngineHarness
     settings:
