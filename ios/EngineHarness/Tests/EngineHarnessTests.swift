@@ -1,11 +1,29 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Metal
 import XCTest
 
 final class EngineHarnessTests: XCTestCase {
+    private enum HarnessContractError: Error {
+        case invalidOpenReply(String)
+    }
+
+    private struct ReferenceMetadata: Decodable {
+        let width: Int
+        let height: Int
+        let channels: Int
+        let encoding: String
+        let params: [String: Bool]
+        let outputColorSpace: String
+        let inputSha256: String
+        let referenceSha256: String
+        let floatTolerance: Double
+        let countTolerance: Double
+        let countOutlierFraction: Double
+    }
+
     private func withEngine(_ body: (OpaquePointer) throws -> Void) throws {
-        setenv("SPK_V2_REFERENCE_OPTICAL", "1", 1)
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let resources = Bundle(for: Self.self).resourceURL?
             .appendingPathComponent("EngineResources")
@@ -18,6 +36,21 @@ final class EngineHarnessTests: XCTestCase {
             Unmanaged.passUnretained(device).toOpaque()))
         defer { spk_engine_destroy(engine) }
         try body(engine)
+    }
+
+    private func withReferenceEngine(_ body: (OpaquePointer) throws -> Void) throws {
+        let key = "SPK_V2_REFERENCE_OPTICAL"
+        let previous = getenv(key).map { String(cString: $0) }
+        setenv(key, "1", 1)
+        defer {
+            if let previous {
+                setenv(key, previous, 1)
+            } else {
+                unsetenv(key)
+            }
+        }
+        // Engine creation and destruction both occur before the environment is restored.
+        try withEngine(body)
     }
 
     func testResourcesAndSafeMath() throws {
@@ -51,51 +84,117 @@ final class EngineHarnessTests: XCTestCase {
         return bundle.appendingPathComponent("Fixtures").appendingPathComponent(name)
     }
 
+    private func isSHA256(_ value: String) -> Bool {
+        value.count == 64 && value == value.lowercased() &&
+            value.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    private func validateOpenReply(
+        _ openReply: UnsafeMutablePointer<CChar>?, metadata: ReferenceMetadata
+    ) throws {
+        let openReply = try XCTUnwrap(openReply)
+        defer { spk_string_free(openReply) }
+        let data = Data(String(cString: openReply).utf8)
+        let object = try JSONSerialization.jsonObject(with: data)
+        let reply = try XCTUnwrap(object as? [String: Any])
+        let actual = try XCTUnwrap(reply["output_color_space"] as? String)
+        guard actual == metadata.outputColorSpace else {
+            let message = "open output_color_space \(actual) != \(metadata.outputColorSpace)"
+            XCTFail(message)
+            throw HarnessContractError.invalidOpenReply(message)
+        }
+    }
+
     func testReference864() throws {
-        let width = 1152
-        let height = 864
-        let channels = 3
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let metadata = try decoder.decode(
+            ReferenceMetadata.self,
+            from: Data(contentsOf: fixture("reference_864.json")))
+        let deterministicParams = ["grain_active", "glare_active", "auto_exposure"]
+        guard metadata.encoding == "little-endian float32, row-major RGB",
+              metadata.width == 1152, metadata.height == 864, metadata.channels == 3,
+              metadata.params.count == deterministicParams.count,
+              deterministicParams.allSatisfy({ metadata.params[$0] == false }),
+              !metadata.outputColorSpace.isEmpty else {
+            XCTFail("invalid reference_864.json fixture contract")
+            return
+        }
+        guard metadata.floatTolerance.isFinite, metadata.floatTolerance >= 0,
+              metadata.countTolerance.isFinite, metadata.countTolerance >= 0,
+              metadata.countOutlierFraction.isFinite,
+              metadata.countOutlierFraction >= 0, metadata.countOutlierFraction <= 1 else {
+            XCTFail("invalid reference tolerances")
+            return
+        }
+        guard isSHA256(metadata.inputSha256), isSHA256(metadata.referenceSha256) else {
+            XCTFail("invalid reference SHA-256 metadata")
+            return
+        }
+
+        let width = metadata.width
+        let height = metadata.height
+        let channels = metadata.channels
         let input = try Data(contentsOf: fixture("input_864.rgb32"))
         let reference = try Data(contentsOf: fixture("reference_864.rgb32"))
         let expectedBytes = width * height * channels * MemoryLayout<Float>.size
-        XCTAssertEqual(input.count, expectedBytes)
-        XCTAssertEqual(reference.count, expectedBytes)
+        guard expectedBytes == 11_943_936,
+              input.count == expectedBytes, reference.count == expectedBytes else {
+            XCTFail("fixtures must each contain exactly 11943936 bytes")
+            return
+        }
+        let inputDigest = SHA256.hash(data: input).map { String(format: "%02x", $0) }.joined()
+        let referenceDigest = SHA256.hash(data: reference).map { String(format: "%02x", $0) }.joined()
+        guard inputDigest == metadata.inputSha256,
+              referenceDigest == metadata.referenceSha256 else {
+            XCTFail("fixture SHA-256 differs from reference_864.json")
+            return
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let deltaData = try encoder.encode(metadata.params)
+        let delta = String(decoding: deltaData, as: UTF8.self)
 
-        try withEngine { engine in
+        try withReferenceEngine { engine in
             var session: OpaquePointer?
             var openReply: UnsafeMutablePointer<CChar>?
-            let delta = #"{"grain_active":false,"glare_active":false,"auto_exposure":false}"#
-            input.withUnsafeBytes { raw in
+            try input.withUnsafeBytes { raw in
+                let baseAddress = try XCTUnwrap(raw.bindMemory(to: Float.self).baseAddress)
                 var image = spk_image(
-                    data: raw.bindMemory(to: Float.self).baseAddress,
+                    data: baseAddress,
                     width: UInt32(width), height: UInt32(height),
                     channels: UInt32(channels))
                 session = spk_open(engine, &image, delta, &openReply)
             }
-            if let openReply { spk_string_free(openReply) }
-            if session == nil {
+            defer {
+                if let session { spk_session_release(session) }
+            }
+            try validateOpenReply(openReply, metadata: metadata)
+            guard let openedSession = session else {
                 XCTFail(spk_last_error(engine).map { String(cString: $0) } ?? "engine call failed")
                 return
             }
-            defer { spk_session_release(session) }
 
             var result = spk_result()
-            let status = spk_render(session, "full", &result)
+            let status = spk_render(openedSession, "full", &result)
             if status != 0 {
                 XCTFail(spk_last_error(engine).map { String(cString: $0) } ?? "engine call failed")
                 return
             }
             defer { spk_result_free(&result) }
-            XCTAssertEqual(Int(result.width), width)
-            XCTAssertEqual(Int(result.height), height)
-            let pixels = try XCTUnwrap(result.rgba16)
             let stride = Int(result.row_stride_px)
+            guard Int(result.width) == width, Int(result.height) == height,
+                  stride >= width else {
+                XCTFail("invalid render dimensions or row stride")
+                return
+            }
+            let pixels = try XCTUnwrap(result.rgba16)
             var maxAbs = 0.0
             var maxCounts = 0
             var outliers = 0
 
-            reference.withUnsafeBytes { raw in
-                let expected = raw.bindMemory(to: Float.self)
+            try reference.withUnsafeBytes { raw in
+                let expected = try XCTUnwrap(raw.bindMemory(to: Float.self).baseAddress)
                 for y in 0..<height {
                     for x in 0..<width {
                         for c in 0..<channels {
@@ -108,7 +207,7 @@ final class EngineHarnessTests: XCTestCase {
                                 .rounded(.down))
                             let countDelta = abs(actualCount - wantedCount)
                             maxCounts = max(maxCounts, countDelta)
-                            if countDelta > 1 { outliers += 1 }
+                            if Double(countDelta) > metadata.countTolerance { outliers += 1 }
                         }
                     }
                 }
@@ -117,8 +216,8 @@ final class EngineHarnessTests: XCTestCase {
             let fraction = Double(outliers) / Double(width * height * channels)
             print("reference864 max_abs=\(maxAbs) max_counts=\(maxCounts) " +
                   "outlier_fraction=\(fraction) elapsed_ms=\(result.elapsed_ms)")
-            XCTAssertLessThanOrEqual(maxAbs, 3e-5)
-            XCTAssertLessThanOrEqual(fraction, 1e-5)
+            XCTAssertLessThanOrEqual(maxAbs, metadata.floatTolerance)
+            XCTAssertLessThanOrEqual(fraction, metadata.countOutlierFraction)
         }
     }
 }

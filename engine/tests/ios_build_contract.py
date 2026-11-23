@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
+import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -36,6 +38,48 @@ class IOSBuildContractTests(unittest.TestCase):
             "--exclude '*.metallib'",
         ):
             self.assertIn(token, text)
+
+    def test_duplicate_source_basenames_are_rejected_before_compilation(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('o="$obj/$(basename "$src" .cpp).o"', text)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tools = root / "engine" / "tools"
+            tools.mkdir(parents=True)
+            script = tools / SCRIPT.name
+            shutil.copy2(SCRIPT, script)
+            for directory in ("core", "gpu"):
+                source = root / "engine" / "src" / directory / "duplicate.cpp"
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text("// duplicate basename fixture\n", encoding="utf-8")
+            shaders = root / "engine" / "src" / "shaders"
+            shaders.mkdir(parents=True)
+            (shaders / "fixture.metal").write_text("// fixture\n", encoding="utf-8")
+            binary = root / "bin"
+            binary.mkdir()
+            xcrun = binary / "xcrun"
+            xcrun.write_text(
+                "#!/bin/bash\n"
+                "if [[ \"$*\" == *\"--show-sdk-path\"* ]]; then echo /tmp; exit 0; fi\n"
+                "if [[ \"$*\" == *\"--find clang++\"* ]]; then echo true; exit 0; fi\n"
+                "echo \"unexpected xcrun: $*\" >&2\n"
+                "exit 86\n",
+                encoding="utf-8",
+            )
+            xcrun.chmod(0o755)
+            environment = os.environ.copy()
+            environment["PATH"] = str(binary) + os.pathsep + environment.get("PATH", "")
+            result = subprocess.run(
+                [shutil.which("bash") or "bash", str(script)],
+                cwd=root,
+                env=environment,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("duplicate source basename", result.stderr)
+            self.assertNotIn("unexpected xcrun", result.stderr)
 
 
 if __name__ == "__main__":
