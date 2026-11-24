@@ -120,19 +120,19 @@ final class RenderCoordinator {
                 self.pump()
             }
             do {
-                if let current = self.jobs.firstIndex(where: { $0.id == job.id }),
-                   self.jobs[current].state == .running {
-                    self.jobs[current].state = .saving
-                    if self.persistAfterMutation(current) != nil { return }
-                }
+                guard let current = self.jobs.firstIndex(where: { $0.id == job.id }),
+                      self.jobs[current].state == .running,
+                      self.isForeground else { return }
+                self.jobs[current].state = .saving
+                if self.persistAfterMutation(current) != nil { return }
                 let result = try await self.processor.process(job.source)
-                guard let current = self.jobs.firstIndex(where: { $0.id == job.id }) else {
+                guard let completedCurrent = self.jobs.firstIndex(where: { $0.id == job.id }) else {
                     throw CaptureError.failed("任务在完成前已被移除；请检查相册")
                 }
-                let saved = try self.store.markSaved(self.jobs[current], asset: result.assetLocalIdentifier)
-                self.jobs[current] = saved
+                let saved = try self.store.markSaved(self.jobs[completedCurrent], asset: result.assetLocalIdentifier)
+                self.jobs[completedCurrent] = saved
                 try self.store.delete(saved)
-                self.jobs.remove(at: current)
+                self.jobs.remove(at: completedCurrent)
                 self.lastEvent = "已存入相册"
                 os_log("capture=%{public}@ elapsed_ms=%{public}.3f peak=%{public}llu engine=%{public}llu",
                        log: .default, type: .info, job.id.uuidString,

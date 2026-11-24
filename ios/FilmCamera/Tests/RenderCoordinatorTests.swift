@@ -78,7 +78,33 @@ final class RenderCoordinatorTests: XCTestCase {
         XCTAssertTrue(admitted.jobs.isEmpty)
     }
 
-    func testInterruptCancelsAndDoesNotAutomaticallyRetryAfterResume() async throws {
+    func testInterruptBeforePumpTaskStartsNeverCallsProcessor() async throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        let processor = ProcessingSpy()
+        let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
+                                            memory: MemoryPolicySpy(allowed: true))
+        try coordinator.enqueue(try makeSources(count: 1, inboxRoot: inbox)[0])
+
+        coordinator.interrupt()
+        await coordinator.drainForTesting()
+
+        let interrupted = try XCTUnwrap(coordinator.jobs.first)
+        XCTAssertEqual(interrupted.state, .needsRetry)
+        XCTAssertTrue(interrupted.failureMessage?.contains("进入后台") == true)
+        XCTAssertTrue(processor.seeds.isEmpty)
+        XCTAssertEqual(processor.maximumConcurrentJobs, 0)
+
+        coordinator.resume(cameraIsLive: true)
+        await coordinator.drainForTesting()
+        XCTAssertTrue(processor.seeds.isEmpty)
+        XCTAssertEqual(coordinator.jobs.first?.state, .needsRetry)
+    }
+
+    func testInterruptAfterProcessStartedCancelsWithoutAutomaticRetry() async throws {
         let root = temporaryJobRoot(), inbox = temporaryJobRoot()
         defer {
             try? FileManager.default.removeItem(at: root)
@@ -88,17 +114,75 @@ final class RenderCoordinatorTests: XCTestCase {
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
         try coordinator.enqueue(try makeSources(count: 1, inboxRoot: inbox)[0])
+        await processor.waitUntilStarted()
+
         coordinator.interrupt()
         await coordinator.drainForTesting()
 
         let interrupted = try XCTUnwrap(coordinator.jobs.first)
         XCTAssertEqual(interrupted.state, .needsRetry)
-        XCTAssertTrue(interrupted.failureMessage?.contains("进入后台") == true)
+        XCTAssertTrue(interrupted.failureMessage?.contains("检查相册") == true)
+        XCTAssertEqual(processor.seeds.count, 1)
         XCTAssertEqual(processor.maximumConcurrentJobs, 1)
 
         coordinator.resume(cameraIsLive: true)
         await coordinator.drainForTesting()
         XCTAssertEqual(processor.seeds.count, 1)
         XCTAssertEqual(coordinator.jobs.first?.state, .needsRetry)
+    }
+
+    func testPhotosFailureDoesNotAutomaticallyRetry() async throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        let processor = ProcessingSpy()
+        processor.failNext(with: CaptureError.failed("injected Photos failure"))
+        let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
+                                            memory: MemoryPolicySpy(allowed: true))
+        try coordinator.enqueue(try makeSources(count: 1, inboxRoot: inbox)[0])
+
+        await coordinator.drainForTesting()
+        await coordinator.drainForTesting()
+
+        let failed = try XCTUnwrap(coordinator.jobs.first)
+        XCTAssertEqual(failed.state, .failed)
+        XCTAssertTrue(failed.failureMessage?.contains("保存可能已开始") == true)
+        XCTAssertTrue(failed.failureMessage?.contains("injected Photos failure") == true)
+        XCTAssertEqual(processor.seeds, [failed.source.grainSeed])
+    }
+
+    func testPersistenceDoubleWriteFailureSuspendsUntilExplicitRetry() async throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        let processor = ProcessingSpy()
+        let memory = MemoryPolicySpy(allowed: false)
+        let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor, memory: memory)
+        let source = try makeSources(count: 1, inboxRoot: inbox)[0]
+        try coordinator.enqueue(source)
+        await coordinator.drainForTesting()
+        let waiting = try XCTUnwrap(coordinator.jobs.first)
+        let stateURL = waiting.source.url.deletingLastPathComponent().appendingPathComponent("job.json")
+        try FileManager.default.removeItem(at: stateURL)
+        try FileManager.default.createDirectory(at: stateURL, withIntermediateDirectories: true)
+
+        coordinator.resume(cameraIsLive: true)
+
+        XCTAssertEqual(coordinator.jobs.first?.state, .failed)
+        XCTAssertTrue(coordinator.lastEvent?.contains("已停止自动调度") == true)
+        memory.allowed = true
+        coordinator.resume(cameraIsLive: true)
+        await coordinator.drainForTesting()
+        XCTAssertTrue(processor.seeds.isEmpty)
+
+        try FileManager.default.removeItem(at: stateURL)
+        try coordinator.retry(waiting.id)
+        await coordinator.drainForTesting()
+        XCTAssertEqual(processor.seeds, [source.grainSeed])
+        XCTAssertTrue(coordinator.jobs.isEmpty)
     }
 }

@@ -66,6 +66,11 @@ final class JobStore {
         try FileManager.default.removeItem(at: root.appendingPathComponent(job.id.uuidString, isDirectory: true))
     }
 
+    private func isUnreadable(_ folder: URL) -> Bool {
+        let name = folder.lastPathComponent
+        return name.hasSuffix(".unreadable") || name.contains(".unreadable-")
+    }
+
     private func preserveUnreadable(_ folder: URL) throws {
         var destination = folder.appendingPathExtension("unreadable")
         if FileManager.default.fileExists(atPath: destination.path) {
@@ -82,8 +87,19 @@ final class JobStore {
             at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
         var jobs: [CaptureJob] = []
         for folder in folders {
+            if isUnreadable(folder) {
+                recoveryWarning = "发现无法恢复的任务；原始文件已保留在 .unreadable 目录"
+                continue
+            }
+            let values = try folder.resourceValues(forKeys: [.isDirectoryKey])
+            guard values.isDirectory == true else { continue }
             let file = folder.appendingPathComponent("job.json")
-            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            if !FileManager.default.fileExists(atPath: file.path) {
+                guard UUID(uuidString: folder.lastPathComponent) != nil else { continue }
+                let contents = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+                if !contents.isEmpty { try preserveUnreadable(folder) }
+                continue
+            }
             var job: CaptureJob
             do {
                 job = try JSONDecoder().decode(CaptureJob.self, from: Data(contentsOf: file))

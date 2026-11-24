@@ -23,8 +23,9 @@ func makeJob(state: CaptureJob.State, store: JobStore, inboxRoot: URL) throws ->
     return job
 }
 
-struct MemoryPolicySpy: CaptureMemoryBudgeting {
-    let allowed: Bool
+final class MemoryPolicySpy: CaptureMemoryBudgeting {
+    var allowed: Bool
+    init(allowed: Bool) { self.allowed = allowed }
     func fits(cameraLive: Bool) -> Bool { allowed }
 }
 
@@ -36,7 +37,7 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
     private var recordedSeeds: [Int] = []
     private var nextError: Error?
     private var waiting: CheckedContinuation<Void, Error>?
-    private var cancelRequested = false
+    private var startObserver: CheckedContinuation<Void, Never>?
 
     init(holdUntilCancel: Bool = false) { self.holdUntilCancel = holdUntilCancel }
 
@@ -45,6 +46,19 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
 
     func failNext(with error: Error) { lock.lock(); nextError = error; lock.unlock() }
 
+    func waitUntilStarted() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if maximum > 0 {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                startObserver = continuation
+                lock.unlock()
+            }
+        }
+    }
+
     func process(_ source: CapturedSource) async throws -> ProcessedCapture {
         lock.lock()
         active += 1
@@ -52,20 +66,23 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         recordedSeeds.append(source.grainSeed)
         let failure = nextError
         nextError = nil
+        let observer = startObserver
+        startObserver = nil
         lock.unlock()
         defer { lock.lock(); active -= 1; lock.unlock() }
-        if let failure { throw failure }
+        if let failure {
+            observer?.resume()
+            throw failure
+        }
         if holdUntilCancel {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if cancelRequested {
-                    lock.unlock()
-                    continuation.resume(throwing: EngineError.cancelled)
-                } else {
-                    waiting = continuation
-                    lock.unlock()
-                }
+                waiting = continuation
+                lock.unlock()
+                observer?.resume()
             }
+        } else {
+            observer?.resume()
         }
         return ProcessedCapture(assetLocalIdentifier: "spy-\(source.id.uuidString)",
                                 fileURL: source.url.deletingLastPathComponent().appendingPathComponent("final.heic"),
@@ -75,7 +92,6 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
 
     func cancel() {
         lock.lock()
-        cancelRequested = true
         let continuation = waiting
         waiting = nil
         lock.unlock()
