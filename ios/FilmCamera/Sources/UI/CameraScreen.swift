@@ -5,6 +5,7 @@ import SwiftUI
 struct CameraScreen: View {
     let model: CameraViewModel
     let session: AVCaptureSession
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         ZStack {
@@ -95,22 +96,45 @@ struct CameraScreen: View {
             if let banner = model.banner { Text(banner).multilineTextAlignment(.center) }
             ForEach(model.coordinator.jobs) { job in
                 if job.state == .failed || job.state == .needsRetry || job.state == .waitingMemory {
-                    HStack {
-                        Text(job.failureMessage ?? "照片尚未保存").lineLimit(2)
-                        Button("重试") { retry(job.id) }
-                            .frame(minWidth: 64, minHeight: 44)
-                        Button("移除") { discard(job.id) }
-                            .frame(minWidth: 64, minHeight: 44)
-                    }
+                    jobRow(job)
                 }
             }
-            if model.showSettings {
+            if needsSettings {
                 Button("打开系统设置") { UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) }
                     .frame(minHeight: 44)
             }
         }
         .font(.footnote)
         .foregroundStyle(.white)
+    }
+
+    private var needsSettings: Bool {
+        model.showSettings || model.coordinator.jobs.contains {
+            $0.failureMessage == RenderCoordinator.photoPermissionDeniedMessage
+        }
+    }
+
+    @ViewBuilder
+    private func jobRow(_ job: CaptureJob) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(job.failureMessage ?? "照片尚未保存")
+                HStack {
+                    Button("重试") { retry(job.id) }
+                        .frame(minWidth: 64, minHeight: 44)
+                    Button("移除") { discard(job.id) }
+                        .frame(minWidth: 64, minHeight: 44)
+                }
+            }
+        } else {
+            HStack {
+                Text(job.failureMessage ?? "照片尚未保存")
+                Button("重试") { retry(job.id) }
+                    .frame(minWidth: 64, minHeight: 44)
+                Button("移除") { discard(job.id) }
+                    .frame(minWidth: 64, minHeight: 44)
+            }
+        }
     }
 
     private func retry(_ id: UUID) {

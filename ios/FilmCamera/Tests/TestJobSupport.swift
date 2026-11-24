@@ -29,31 +29,44 @@ final class MemoryPolicySpy: CaptureMemoryBudgeting {
     func fits(cameraLive: Bool) -> Bool { allowed }
 }
 
+enum ProcessingHoldStage {
+    case render, photos
+}
+
 final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
     private let lock = NSLock()
     private let holdUntilCancel: Bool
     private let holdFirstUntilRelease: Bool
+    private let holdFirstAtStage: ProcessingHoldStage?
     private let afterPrepare: (() -> Void)?
     private var active = 0
     private var maximum = 0
     private var recordedSeeds: [Int] = []
     private var recordedPreparedIDs: [UUID] = []
+    private var recordedAssetIDs: [String] = []
     private var preparedOperations = Set<UUID>()
     private var cancelledOperations = Set<UUID>()
     private var nextError: Error?
     private var waiting: CheckedContinuation<Void, Error>?
     private var startObserver: CheckedContinuation<Void, Never>?
+    private var holdObserver: CheckedContinuation<Void, Never>?
+    private var photosObserver: CheckedContinuation<Void, Never>?
+    private var cancelObserver: CheckedContinuation<Void, Never>?
+    private var holdCount = 0
+    private var cancelCount = 0
 
     init(holdUntilCancel: Bool = false, holdFirstUntilRelease: Bool = false,
-         afterPrepare: (() -> Void)? = nil) {
+         holdFirstAtStage: ProcessingHoldStage? = nil, afterPrepare: (() -> Void)? = nil) {
         self.holdUntilCancel = holdUntilCancel
         self.holdFirstUntilRelease = holdFirstUntilRelease
+        self.holdFirstAtStage = holdFirstAtStage
         self.afterPrepare = afterPrepare
     }
 
     var maximumConcurrentJobs: Int { lock.lock(); defer { lock.unlock() }; return maximum }
     var seeds: [Int] { lock.lock(); defer { lock.unlock() }; return recordedSeeds }
     var preparedIDs: [UUID] { lock.lock(); defer { lock.unlock() }; return recordedPreparedIDs }
+    var savedAssetIDs: [String] { lock.lock(); defer { lock.unlock() }; return recordedAssetIDs }
 
     func failNext(with error: Error) { lock.lock(); nextError = error; lock.unlock() }
 
@@ -78,12 +91,64 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         }
     }
 
+    func waitUntilFirstHold() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if holdCount > 0 {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                holdObserver = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func waitUntilFirstPhotosSave() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if !recordedAssetIDs.isEmpty {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                photosObserver = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func waitUntilCancelled() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if cancelCount > 0 {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                cancelObserver = continuation
+                lock.unlock()
+            }
+        }
+    }
+
     func releaseFirst() {
         lock.lock()
         let continuation = waiting
         waiting = nil
         lock.unlock()
         continuation?.resume()
+    }
+
+    private func hold(startObserver: CheckedContinuation<Void, Never>? = nil) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            waiting = continuation
+            holdCount += 1
+            let observer = holdObserver
+            holdObserver = nil
+            lock.unlock()
+            startObserver?.resume()
+            observer?.resume()
+        }
     }
 
     func process(_ source: CapturedSource, operation: UUID) async throws -> ProcessedCapture {
@@ -96,7 +161,8 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         nextError = nil
         let wasPrepared = preparedOperations.contains(operation)
         let wasCancelled = cancelledOperations.contains(operation)
-        let shouldHold = (holdUntilCancel || holdFirstUntilRelease) && isFirstProcess
+        let shouldHold = (holdUntilCancel || holdFirstUntilRelease || holdFirstAtStage != nil) && isFirstProcess
+        let stage = holdFirstAtStage ?? .render
         let observer = startObserver
         startObserver = nil
         lock.unlock()
@@ -119,17 +185,22 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
             observer?.resume()
             throw failure
         }
-        if shouldHold {
-            try await withCheckedThrowingContinuation { continuation in
-                lock.lock()
-                waiting = continuation
-                lock.unlock()
-                observer?.resume()
-            }
+        if shouldHold && stage == .render {
+            try await hold(startObserver: observer)
         } else {
             observer?.resume()
         }
-        return ProcessedCapture(assetLocalIdentifier: "spy-\(source.id.uuidString)",
+        let asset = "spy-\(source.id.uuidString)"
+        lock.lock()
+        recordedAssetIDs.append(asset)
+        let photosObserver = self.photosObserver
+        self.photosObserver = nil
+        lock.unlock()
+        photosObserver?.resume()
+        if shouldHold && stage == .photos {
+            try await hold()
+        }
+        return ProcessedCapture(assetLocalIdentifier: asset,
                                 fileURL: source.url.deletingLastPathComponent().appendingPathComponent("final.heic"),
                                 metrics: RenderMetrics(rowStridePixels: source.width, engineMilliseconds: 1,
                                                        peakFootprint: 1, engineHeldBytes: 1))
@@ -137,13 +208,17 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
 
     func cancel() {
         lock.lock()
+        cancelCount += 1
         for operation in preparedOperations { cancelledOperations.insert(operation) }
         var continuation: CheckedContinuation<Void, Error>?
-        if !holdFirstUntilRelease {
+        if !holdFirstUntilRelease && holdFirstAtStage == nil {
             continuation = waiting
             waiting = nil
         }
+        let observer = cancelObserver
+        cancelObserver = nil
         lock.unlock()
+        observer?.resume()
         continuation?.resume(throwing: EngineError.cancelled)
     }
 }

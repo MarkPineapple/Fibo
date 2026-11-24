@@ -13,6 +13,10 @@ final class CameraViewModel {
     private(set) var capturing = false
     var banner: String?
     var showSettings = false
+    private var hasRestored = false
+    private var lifecycleGeneration: UInt = 0
+    private var lifecycleTail: Task<Void, Never>?
+    private var wantsCamera = false
 
     init(settings: SettingsStore, camera: CameraDriving, coordinator: RenderCoordinator) {
         self.settings = settings
@@ -21,18 +25,70 @@ final class CameraViewModel {
     }
 
     func start() async {
+        await activate()
+    }
+
+    func foreground() async {
+        await activate()
+    }
+
+    private func activate() async {
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        wantsCamera = true
         ready = false
         do {
+            try restoreOnceIfNeeded()
+        } catch {
+            banner = String(describing: error)
+            showSettings = false
+            return
+        }
+        await enqueueLifecycle(generation: generation, shouldStart: true)
+    }
+
+    private func restoreOnceIfNeeded() throws {
+        guard !hasRestored else { return }
+        try coordinator.restore()
+        hasRestored = true
+    }
+
+    private func enqueueLifecycle(generation: UInt, shouldStart: Bool) async {
+        let previous = lifecycleTail
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            if shouldStart {
+                await self.startCamera(generation: generation)
+            } else {
+                await self.stopCamera(generation: generation)
+            }
+        }
+        lifecycleTail = task
+        await task.value
+    }
+
+    private func startCamera(generation: UInt) async {
+        guard generation == lifecycleGeneration, wantsCamera else { return }
+        do {
             try await camera.start()
-            try coordinator.restore()
+            guard generation == lifecycleGeneration, wantsCamera else {
+                await camera.stop()
+                return
+            }
             ready = true
             banner = nil
             showSettings = false
             coordinator.resume(cameraIsLive: true)
         } catch {
+            guard generation == lifecycleGeneration, wantsCamera else {
+                await camera.stop()
+                return
+            }
             ready = false
             banner = (error as? CaptureError) == .cameraPermissionDenied ? "需要相机权限才能拍摄" : String(describing: error)
             showSettings = (error as? CaptureError) == .cameraPermissionDenied
+            coordinator.resume(cameraIsLive: false)
         }
     }
 
@@ -58,12 +114,17 @@ final class CameraViewModel {
     }
 
     func background() async {
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        wantsCamera = false
         ready = false
         coordinator.interrupt()
-        await camera.stop()
+        await enqueueLifecycle(generation: generation, shouldStart: false)
     }
 
-    func foreground() async {
-        await start()
+    private func stopCamera(generation: UInt) async {
+        await camera.stop()
+        guard generation == lifecycleGeneration, !wantsCamera else { return }
+        ready = false
     }
 }

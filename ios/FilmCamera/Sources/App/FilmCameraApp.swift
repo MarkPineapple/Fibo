@@ -8,11 +8,59 @@ struct FilmCameraApp: App {
 }
 
 @MainActor
+final class CameraPhaseController {
+    private var latestPhase: ScenePhase
+    private var model: CameraViewModel?
+    private var phaseTail: Task<Void, Never>?
+
+    init(initialPhase: ScenePhase = .active) {
+        latestPhase = initialPhase
+    }
+
+    func update(_ phase: ScenePhase) {
+        latestPhase = phase
+        guard let model else { return }
+        let previous = phaseTail
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.apply(phase, to: model)
+        }
+        phaseTail = task
+    }
+
+    private func apply(_ phase: ScenePhase, to model: CameraViewModel) async {
+        switch phase {
+        case .background:
+            await model.background()
+        case .active:
+            await model.foreground()
+        default:
+            break
+        }
+    }
+
+    func attach(_ model: CameraViewModel) async {
+        guard self.model == nil else { return }
+        self.model = model
+        switch latestPhase {
+        case .active:
+            await model.start()
+        case .background, .inactive:
+            await model.background()
+        @unknown default:
+            await model.background()
+        }
+    }
+}
+
+@MainActor
 private struct CameraRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var camera: CameraController?
     @State private var model: CameraViewModel?
     @State private var startupError: String?
+    @State private var phases = CameraPhaseController()
 
     var body: some View {
         ZStack {
@@ -23,17 +71,12 @@ private struct CameraRootView: View {
                 startupContent
             }
         }
-        .task { await assembleCamera() }
+        .task {
+            phases.update(scenePhase)
+            await assembleCamera()
+        }
         .onChange(of: scenePhase) { _, phase in
-            guard let model else { return }
-            switch phase {
-            case .background:
-                Task { await model.background() }
-            case .active:
-                Task { await model.foreground() }
-            default:
-                break
-            }
+            phases.update(phase)
         }
     }
 
@@ -70,7 +113,7 @@ private struct CameraRootView: View {
             let model = CameraViewModel(settings: SettingsStore(defaults: .standard), camera: camera, coordinator: coordinator)
             self.camera = camera
             self.model = model
-            await model.start()
+            await phases.attach(model)
         } catch {
             startupError = "胶片引擎启动失败，无法拍摄：\(error)"
         }

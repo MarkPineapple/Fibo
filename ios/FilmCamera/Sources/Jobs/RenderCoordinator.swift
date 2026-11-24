@@ -6,12 +6,14 @@ import OSLog
 @MainActor
 final class RenderCoordinator {
     static let capacity = 3
+    static let photoPermissionDeniedMessage = "需要相册权限才能保存成片；原始照片已保留"
     private(set) var jobs: [CaptureJob] = []
     private(set) var lastEvent: String?
     private let store: JobStore
     private let processor: CaptureProcessing
     private let memory: CaptureMemoryBudgeting
     private var pumpTask: Task<Void, Never>?
+    private var pumpHasStarted = false
     private var isForeground = true
     private var cameraLive = true
     private var persistenceSuspended = false
@@ -23,9 +25,11 @@ final class RenderCoordinator {
     }
 
     func restore() throws {
+        guard pumpTask == nil, !pumpHasStarted else {
+            throw CaptureError.failed("只能在冷启动且尚未调度时恢复任务")
+        }
         jobs = try store.loadRecovered()
         lastEvent = store.recoveryWarning
-        pump()
     }
 
     func enqueue(_ source: CapturedSource) throws {
@@ -101,6 +105,7 @@ final class RenderCoordinator {
     }
 
     private func pump() {
+        pumpHasStarted = true
         guard isForeground, !persistenceSuspended, pumpTask == nil,
               let index = jobs.firstIndex(where: { $0.state == .queued || $0.state == .waitingMemory }) else { return }
         guard memory.fits(cameraLive: cameraLive) else {
@@ -144,10 +149,16 @@ final class RenderCoordinator {
                 }) else { return }
                 if self.jobs[current].state != .needsRetry {
                     let wasSaving = self.jobs[current].state == .saving || self.jobs[current].state == .saved
-                    self.jobs[current].state = self.isCancellation(error) ? .needsRetry : .failed
-                    self.jobs[current].failureMessage = wasSaving && !self.isCancellation(error)
-                        ? "保存可能已开始，请先检查相册；\(error)"
-                        : String(describing: error)
+                    let cancelled = self.isCancellation(error)
+                    let photoPermissionDenied = (error as? CaptureError) == .photoPermissionDenied
+                    self.jobs[current].state = cancelled ? .needsRetry : .failed
+                    if photoPermissionDenied {
+                        self.jobs[current].failureMessage = Self.photoPermissionDeniedMessage
+                    } else {
+                        self.jobs[current].failureMessage = wasSaving && !cancelled
+                            ? "保存可能已开始，请先检查相册；\(error)"
+                            : String(describing: error)
+                    }
                     self.persistAfterMutation(current)
                 }
                 if !self.persistenceSuspended {

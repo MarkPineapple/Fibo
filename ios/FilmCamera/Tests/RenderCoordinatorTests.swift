@@ -237,6 +237,31 @@ final class RenderCoordinatorTests: XCTestCase {
         XCTAssertEqual(processor.seeds, [failed.source.grainSeed])
     }
 
+    func testRestoreRefusesToOverwriteAnActivePump() async throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        let processor = ProcessingSpy(holdFirstUntilRelease: true)
+        let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
+                                            memory: MemoryPolicySpy(allowed: true))
+        try coordinator.enqueue(try makeSources(count: 1, inboxRoot: inbox)[0])
+        await processor.waitUntilStarted()
+        await processor.waitUntilFirstHold()
+        let before = try XCTUnwrap(coordinator.jobs.first)
+
+        XCTAssertThrowsError(try coordinator.restore())
+
+        let after = try XCTUnwrap(coordinator.jobs.first)
+        XCTAssertEqual(after.id, before.id)
+        XCTAssertEqual(after.attempt, before.attempt)
+        XCTAssertEqual(after.state, before.state)
+        processor.releaseFirst()
+        await coordinator.drainForTesting()
+        XCTAssertEqual(processor.savedAssetIDs.count, 1)
+    }
+
     func testPersistenceDoubleWriteFailureSuspendsUntilExplicitRetry() async throws {
         let root = temporaryJobRoot(), inbox = temporaryJobRoot()
         defer {
