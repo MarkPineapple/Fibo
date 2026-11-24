@@ -48,8 +48,10 @@ final class EngineClientTests: XCTestCase {
         let engine = try await Task.detached { try EngineClient(bundle: .main) }.value
         let gate = MainThreadRenderGate()
         engine.engineWorkStartedForTesting = { gate.holdEngineQueueUntilMainMarker() }
+        let operation = UUID()
+        engine.prepare(operation: operation)
         let render = Task.detached { () throws -> RenderedPhoto in
-            let result = try await engine.render(source)
+            let result = try await engine.render(source, operation: operation)
             gate.markFinished()
             return result
         }
@@ -79,7 +81,7 @@ final class EngineClientTests: XCTestCase {
         XCTAssertGreaterThan(rendered.metrics.engineHeldBytes, 0)
     }
 
-    func testCancelBeforeQueuedWorkStartsIsOperationScoped() async throws {
+    func testCancelBeforeQueuedWorkStartsCancelsPreparedAndCleansRetry() async throws {
         let fixture = try FixtureImages.displayP3HEIC12MP()
         defer { try? FileManager.default.removeItem(at: fixture.deletingLastPathComponent()) }
         let source = try FixtureSources.make(url: fixture)
@@ -92,15 +94,19 @@ final class EngineClientTests: XCTestCase {
         engine.engineWorkStartedForTesting = {
             if starts.mark() == 1 { gate.holdEngineQueueUntilMainMarker() }
         }
-        let first = Task.detached { try await engine.render(source) }
+        let firstOperation = UUID(), secondOperation = UUID()
+        engine.prepare(operation: firstOperation)
+        let first = Task.detached { try await engine.render(source, operation: firstOperation) }
         try await waitUntil { gate.hasEntered }
-        let second = Task.detached { try await engine.render(source) }
+        engine.prepare(operation: secondOperation)
+        let second = Task.detached { try await engine.render(source, operation: secondOperation) }
         try await waitUntil { registrations.count == 2 }
         engine.cancel()
         gate.placeMainMarker()
-        _ = try await first.value
+        try await expectCancelled(first)
         try await expectCancelled(second)
-        let next = try await engine.render(source)
+        engine.prepare(operation: secondOperation)
+        let next = try await engine.render(source, operation: secondOperation)
         XCTAssertEqual(next.image.width, source.width)
         XCTAssertEqual(next.image.height, source.height)
     }
@@ -113,7 +119,9 @@ final class EngineClientTests: XCTestCase {
         let gate = MainThreadRenderGate()
         defer { gate.placeMainMarker() }
         engine.engineWorkStartedForTesting = { gate.holdEngineQueueUntilMainMarker() }
-        let render = Task.detached { try await engine.render(source) }
+        let operation = UUID()
+        engine.prepare(operation: operation)
+        let render = Task.detached { try await engine.render(source, operation: operation) }
         try await waitUntil { gate.hasEntered }
         engine.cancel()
         gate.placeMainMarker()
@@ -128,7 +136,9 @@ final class EngineClientTests: XCTestCase {
         let gate = MainThreadRenderGate()
         defer { gate.placeMainMarker() }
         engine.engineRenderStartedForTesting = { gate.holdEngineQueueUntilMainMarker() }
-        let render = Task.detached { try await engine.render(source) }
+        let operation = UUID()
+        engine.prepare(operation: operation)
+        let render = Task.detached { try await engine.render(source, operation: operation) }
         try await waitUntil { gate.hasEntered }
         engine.cancel()
         engine.cancel()
@@ -144,7 +154,9 @@ final class EngineClientTests: XCTestCase {
         let gate = MainThreadRenderGate()
         defer { gate.placeMainMarker() }
         engine.outputTransformFinishedForTesting = { gate.holdEngineQueueUntilMainMarker() }
-        let render = Task.detached { try await engine.render(source) }
+        let operation = UUID()
+        engine.prepare(operation: operation)
+        let render = Task.detached { try await engine.render(source, operation: operation) }
         try await waitUntil { gate.hasEntered }
         engine.cancel()
         gate.placeMainMarker()

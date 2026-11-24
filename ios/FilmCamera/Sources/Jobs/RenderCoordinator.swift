@@ -125,7 +125,8 @@ final class RenderCoordinator {
                       self.isForeground else { return }
                 self.jobs[current].state = .saving
                 if self.persistAfterMutation(current) != nil { return }
-                let result = try await self.processor.process(job.source)
+                self.processor.prepare(job.id)
+                let result = try await self.processor.process(job.source, operation: job.id)
                 guard let completedCurrent = self.jobs.firstIndex(where: { $0.id == job.id }) else {
                     throw CaptureError.failed("任务在完成前已被移除；请检查相册")
                 }

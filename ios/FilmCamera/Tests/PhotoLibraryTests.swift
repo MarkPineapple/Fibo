@@ -31,7 +31,7 @@ final class PhotoLibraryTests: XCTestCase {
         })
         do {
             _ = try await library.saveHEIC(at: url)
-            XCTFail("performChanges error must throw")
+            XCTFail("performChanges must throw")
         } catch {
             XCTAssertEqual(error as? CaptureError, .failed("injected performChanges failure"))
         }
@@ -50,19 +50,38 @@ final class PhotoLibraryTests: XCTestCase {
 
 private final class CaptureRendererSpy: CaptureRendering {
     private let renderHandler: (CapturedSource) throws -> RenderedPhoto
+    private var preparedOperations = Set<UUID>()
+    private var cancelledOperations = Set<UUID>()
+    private(set) var preparedOperationIDs: [UUID] = []
     private(set) var renderedSourceIDs: [UUID] = []
+    private(set) var renderedOperationIDs: [UUID] = []
     private(set) var cancelCount = 0
 
     init(render: @escaping (CapturedSource) throws -> RenderedPhoto) {
         renderHandler = render
     }
 
-    func render(_ source: CapturedSource) async throws -> RenderedPhoto {
+    func prepare(operation: UUID) {
+        preparedOperations.insert(operation)
+        preparedOperationIDs.append(operation)
+    }
+
+    func render(_ source: CapturedSource, operation: UUID) async throws -> RenderedPhoto {
+        defer {
+            preparedOperations.remove(operation)
+            cancelledOperations.remove(operation)
+        }
+        guard preparedOperations.contains(operation) else { throw EngineError.failed("operation was not prepared") }
+        if cancelledOperations.contains(operation) { throw EngineError.cancelled }
         renderedSourceIDs.append(source.id)
+        renderedOperationIDs.append(operation)
         return try renderHandler(source)
     }
 
-    func cancel() { cancelCount += 1 }
+    func cancel() {
+        cancelCount += 1
+        for operation in preparedOperations { cancelledOperations.insert(operation) }
+    }
 }
 
 private final class PhotoSavingSpy: PhotoSaving {
@@ -96,10 +115,14 @@ final class CaptureProcessorTests: XCTestCase {
             return "asset-processor"
         }
         let processor = CaptureProcessor(renderer: renderer, photos: photos)
+        let operation = UUID()
 
-        let result = try await processor.process(source)
+        processor.prepare(operation: operation)
+        let result = try await processor.process(source, operation: operation)
 
+        XCTAssertEqual(renderer.preparedOperationIDs, [operation])
         XCTAssertEqual(renderer.renderedSourceIDs, [source.id])
+        XCTAssertEqual(renderer.renderedOperationIDs, [operation])
         XCTAssertEqual(photos.savedURLs, [result.fileURL])
         XCTAssertEqual(result.fileURL, sourceURL.deletingLastPathComponent().appendingPathComponent("final.heic"))
         XCTAssertEqual(result.assetLocalIdentifier, "asset-processor")
@@ -119,5 +142,37 @@ final class CaptureProcessorTests: XCTestCase {
         XCTAssertEqual(renderer.cancelCount, 1)
         XCTAssertTrue(renderer.renderedSourceIDs.isEmpty)
         XCTAssertTrue(photos.savedURLs.isEmpty)
+    }
+
+    func testProcessorCancelAfterPrepareBeforeProcessDoesNotWriteOrSavePhotos() async throws {
+        let operation = UUID()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = CapturedSource(id: operation, url: folder.appendingPathComponent("source.heic"),
+                                    settings: CaptureSettings(), grainSeed: 77, codec: "heic",
+                                    width: 4032, height: 3024, createdAt: Date())
+        let renderer = CaptureRendererSpy { _ in
+            XCTFail("a cancelled renderer must not enter its render handler")
+            throw CaptureError.failed("render must not run")
+        }
+        let photos = PhotoSavingSpy { _ in
+            XCTFail("a cancelled process must not save Photos")
+            return "unexpected"
+        }
+        let processor = CaptureProcessor(renderer: renderer, photos: photos)
+
+        processor.prepare(operation: operation)
+        processor.cancel()
+        do {
+            _ = try await processor.process(source, operation: operation)
+            XCTFail("prepared cancellation must throw at the renderer entry")
+        } catch EngineError.cancelled {
+            // Expected: the operation was registered before cancellation.
+        }
+
+        XCTAssertEqual(renderer.preparedOperationIDs, [operation])
+        XCTAssertTrue(renderer.renderedSourceIDs.isEmpty)
+        XCTAssertTrue(photos.savedURLs.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("final.heic").path))
     }
 }

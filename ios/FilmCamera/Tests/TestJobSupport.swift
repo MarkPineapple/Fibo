@@ -32,19 +32,35 @@ final class MemoryPolicySpy: CaptureMemoryBudgeting {
 final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
     private let lock = NSLock()
     private let holdUntilCancel: Bool
+    private let afterPrepare: (() -> Void)?
     private var active = 0
     private var maximum = 0
     private var recordedSeeds: [Int] = []
+    private var recordedPreparedIDs: [UUID] = []
+    private var preparedOperations = Set<UUID>()
+    private var cancelledOperations = Set<UUID>()
     private var nextError: Error?
     private var waiting: CheckedContinuation<Void, Error>?
     private var startObserver: CheckedContinuation<Void, Never>?
 
-    init(holdUntilCancel: Bool = false) { self.holdUntilCancel = holdUntilCancel }
+    init(holdUntilCancel: Bool = false, afterPrepare: (() -> Void)? = nil) {
+        self.holdUntilCancel = holdUntilCancel
+        self.afterPrepare = afterPrepare
+    }
 
     var maximumConcurrentJobs: Int { lock.lock(); defer { lock.unlock() }; return maximum }
     var seeds: [Int] { lock.lock(); defer { lock.unlock() }; return recordedSeeds }
+    var preparedIDs: [UUID] { lock.lock(); defer { lock.unlock() }; return recordedPreparedIDs }
 
     func failNext(with error: Error) { lock.lock(); nextError = error; lock.unlock() }
+
+    func prepare(operation: UUID) {
+        lock.lock()
+        preparedOperations.insert(operation)
+        recordedPreparedIDs.append(operation)
+        lock.unlock()
+        afterPrepare?()
+    }
 
     func waitUntilStarted() async {
         await withCheckedContinuation { continuation in
@@ -59,17 +75,33 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         }
     }
 
-    func process(_ source: CapturedSource) async throws -> ProcessedCapture {
+    func process(_ source: CapturedSource, operation: UUID) async throws -> ProcessedCapture {
         lock.lock()
         active += 1
         maximum = max(maximum, active)
         recordedSeeds.append(source.grainSeed)
         let failure = nextError
         nextError = nil
+        let wasPrepared = preparedOperations.contains(operation)
+        let wasCancelled = cancelledOperations.contains(operation)
         let observer = startObserver
         startObserver = nil
         lock.unlock()
-        defer { lock.lock(); active -= 1; lock.unlock() }
+        defer {
+            lock.lock()
+            active -= 1
+            preparedOperations.remove(operation)
+            cancelledOperations.remove(operation)
+            lock.unlock()
+        }
+        if !wasPrepared {
+            observer?.resume()
+            throw EngineError.failed("operation was not prepared")
+        }
+        if wasCancelled {
+            observer?.resume()
+            throw EngineError.cancelled
+        }
         if let failure {
             observer?.resume()
             throw failure
@@ -92,6 +124,7 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
 
     func cancel() {
         lock.lock()
+        for operation in preparedOperations { cancelledOperations.insert(operation) }
         let continuation = waiting
         waiting = nil
         lock.unlock()

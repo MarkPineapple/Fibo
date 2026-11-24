@@ -131,6 +131,33 @@ final class RenderCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.jobs.first?.state, .needsRetry)
     }
 
+    func testInterruptAfterPrepareBeforeProcessCancelsAtProcessorEntry() async throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        var coordinator: RenderCoordinator?
+        let processor = ProcessingSpy(afterPrepare: { coordinator?.interrupt() })
+        let created = RenderCoordinator(store: JobStore(root: root), processor: processor,
+                                        memory: MemoryPolicySpy(allowed: true))
+        coordinator = created
+        let source = try makeSources(count: 1, inboxRoot: inbox)[0]
+        try created.enqueue(source)
+
+        await created.drainForTesting()
+
+        let interrupted = try XCTUnwrap(created.jobs.first)
+        XCTAssertEqual(interrupted.id, source.id)
+        XCTAssertEqual(interrupted.state, .needsRetry)
+        XCTAssertEqual(processor.preparedIDs, [source.id])
+        XCTAssertEqual(processor.seeds, [source.grainSeed])
+        XCTAssertTrue(interrupted.failureMessage?.contains("检查相册") == true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: interrupted.source.url.path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: interrupted.source.url.deletingLastPathComponent().appendingPathComponent("final.heic").path))
+    }
+
     func testPhotosFailureDoesNotAutomaticallyRetry() async throws {
         let root = temporaryJobRoot(), inbox = temporaryJobRoot()
         defer {

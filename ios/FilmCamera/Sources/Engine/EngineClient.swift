@@ -9,7 +9,7 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
     private let transformer: OutputTransformer
     private let work = DispatchQueue(label: "org.spektralab.ios.FilmCamera.engine", qos: .userInitiated)
     private let lock = NSLock()
-    private var currentOperation: UUID?
+    private var preparedOperations = Set<UUID>()
     private var cancelledOperations = Set<UUID>()
     private var inFlight: (operation: UUID, session: OpaquePointer)?
 #if DEBUG
@@ -41,14 +41,16 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
 
     deinit { spk_engine_destroy(engine) }
 
-    func render(_ source: CapturedSource) async throws -> RenderedPhoto {
-        let operation = UUID()
+    func prepare(operation: UUID) {
         lock.lock()
-        currentOperation = operation
+        preparedOperations.insert(operation)
         lock.unlock()
 #if DEBUG
         operationRegisteredForTesting?()
 #endif
+    }
+
+    func render(_ source: CapturedSource, operation: UUID) async throws -> RenderedPhoto {
         return try await withCheckedThrowingContinuation { continuation in
             work.async {
                 continuation.resume(with: Result {
@@ -60,9 +62,9 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
 
     func cancel() {
         lock.lock(); defer { lock.unlock() }
-        guard let operation = currentOperation else { return }
-        cancelledOperations.insert(operation)
-        if let inFlight, inFlight.operation == operation {
+        for operation in preparedOperations { cancelledOperations.insert(operation) }
+        if let inFlight {
+            cancelledOperations.insert(inFlight.operation)
             spk_cancel(inFlight.session, nil)
         }
     }
@@ -173,8 +175,8 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
 
     private func finish(_ operation: UUID) {
         lock.lock(); defer { lock.unlock() }
+        preparedOperations.remove(operation)
         cancelledOperations.remove(operation)
-        if currentOperation == operation { currentOperation = nil }
     }
 
     private func outputTransform(_ source: String, _ target: String, _ compression: String?) throws -> OutputTransformData {

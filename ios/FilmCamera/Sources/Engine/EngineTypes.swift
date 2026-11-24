@@ -37,7 +37,8 @@ struct RenderedPhoto {
 }
 
 protocol CaptureRendering: AnyObject {
-    func render(_ source: CapturedSource) async throws -> RenderedPhoto
+    func prepare(operation: UUID)
+    func render(_ source: CapturedSource, operation: UUID) async throws -> RenderedPhoto
     func cancel()
 }
 

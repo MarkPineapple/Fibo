@@ -7,7 +7,8 @@ struct ProcessedCapture {
 }
 
 protocol CaptureProcessing: AnyObject {
-    func process(_ source: CapturedSource) async throws -> ProcessedCapture
+    func prepare(operation: UUID)
+    func process(_ source: CapturedSource, operation: UUID) async throws -> ProcessedCapture
     func cancel()
 }
 
@@ -20,8 +21,10 @@ final class CaptureProcessor: CaptureProcessing {
         self.photos = photos
     }
 
-    func process(_ source: CapturedSource) async throws -> ProcessedCapture {
-        let rendered = try await renderer.render(source)
+    func prepare(operation: UUID) { renderer.prepare(operation: operation) }
+
+    func process(_ source: CapturedSource, operation: UUID) async throws -> ProcessedCapture {
+        let rendered = try await renderer.render(source, operation: operation)
         let output = source.url.deletingLastPathComponent().appendingPathComponent("final.heic")
         try HEICWriter.write(rendered.image, source: source.url, to: output)
         let identifier = try await photos.saveHEIC(at: output)
