@@ -45,12 +45,24 @@ final class RecipeAndSettingsTests: XCTestCase {
         ]
         XCTAssertEqual(actual.count, expected.count)
         XCTAssertEqual(Set(actual.keys), Set(expected.keys))
-        for key in expected.keys {
-            XCTAssertEqual(
-                String(describing: actual[key]!),
-                String(describing: expected[key]!),
-                key
-            )
+        for (key, expectedValue) in expected {
+            let actualValue = try XCTUnwrap(actual[key], key)
+            switch expectedValue {
+            case let expectedBool as Bool:
+                let actualBool = try XCTUnwrap(actualValue as? Bool, key)
+                XCTAssertEqual(actualBool, expectedBool, key)
+            case let expectedDouble as Double:
+                let actualDouble = try XCTUnwrap(actualValue as? Double, key)
+                XCTAssertEqual(actualDouble, expectedDouble, key)
+            case let expectedInt as Int:
+                let actualInt = try XCTUnwrap(actualValue as? Int, key)
+                XCTAssertEqual(actualInt, expectedInt, key)
+            case let expectedString as String:
+                let actualString = try XCTUnwrap(actualValue as? String, key)
+                XCTAssertEqual(actualString, expectedString, key)
+            default:
+                XCTFail("Unsupported expected value type for \(key)")
+            }
         }
         XCTAssertNil(actual["lut_mode"])
     }

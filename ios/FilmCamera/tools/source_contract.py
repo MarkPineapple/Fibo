@@ -89,6 +89,24 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotRegex(recipe, r"let wire: \[String: Any\] = \[")
         self.assertNotIn('"lut_mode"', recipe)
 
+    def test_full_wire_xctest_uses_typed_safe_comparisons(self):
+        paths = [
+            HERE / "Tests/RecipeAndSettingsTests.swift",
+            ROOT / "docs/superpowers/plans/2026-11-24-ios-film-preview.md",
+        ]
+        for path in paths:
+            text = path.read_text(encoding="utf-8")
+            start = text.index("func testCanonicalRecipePreservesEveryFullWireField()")
+            end = text.index('XCTAssertNil(actual["lut_mode"])', start)
+            example = text[start:end]
+            self.assertNotIn("String(describing:", example, path.as_posix())
+            self.assertNotRegex(example, r"(?:actual|expected)\[[^\]\n]+\]!",
+                                path.as_posix())
+            self.assertIn("for (key, expectedValue) in expected", example)
+            self.assertIn("try XCTUnwrap(actual[key], key)", example)
+            for type_name in ("Bool", "Double", "Int", "String"):
+                self.assertIn(f"actualValue as? {type_name}", example)
+
     def test_open_only_lut_mode_source_contract(self):
         engine = (ROOT / "engine/src/pipeline/engine.cpp").read_text(encoding="utf-8")
         self.assertIn('constexpr const char* kLutModeKey = "lut_mode";', engine)
