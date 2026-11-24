@@ -1,0 +1,175 @@
+import Foundation
+import Observation
+import OSLog
+
+@Observable
+@MainActor
+final class RenderCoordinator {
+    static let capacity = 3
+    private(set) var jobs: [CaptureJob] = []
+    private(set) var lastEvent: String?
+    private let store: JobStore
+    private let processor: CaptureProcessing
+    private let memory: CaptureMemoryBudgeting
+    private var pumpTask: Task<Void, Never>?
+    private var isForeground = true
+    private var cameraLive = true
+    private var persistenceSuspended = false
+
+    init(store: JobStore, processor: CaptureProcessing, memory: CaptureMemoryBudgeting) {
+        self.store = store
+        self.processor = processor
+        self.memory = memory
+    }
+
+    func restore() throws {
+        jobs = try store.loadRecovered()
+        lastEvent = store.recoveryWarning
+        pump()
+    }
+
+    func enqueue(_ source: CapturedSource) throws {
+        guard jobs.count < Self.capacity else { throw CaptureError.queueFull }
+        let job = try store.adopt(source)
+        jobs.append(job)
+        pump()
+    }
+
+    func retry(_ id: UUID) throws {
+        guard let index = jobs.firstIndex(where: { $0.id == id }),
+              jobs[index].state == .failed || jobs[index].state == .needsRetry else { return }
+        persistenceSuspended = false
+        jobs[index].state = .queued
+        jobs[index].failureMessage = nil
+        jobs[index].attempt += 1
+        if let error = persistAfterMutation(index) {
+            throw error
+        }
+        pump()
+    }
+
+    func discard(_ id: UUID) throws {
+        guard let index = jobs.firstIndex(where: { $0.id == id }),
+              jobs[index].state != .running && jobs[index].state != .saving else { return }
+        try store.delete(jobs[index])
+        jobs.remove(at: index)
+    }
+
+    func interrupt() {
+        isForeground = false
+        cameraLive = false
+        processor.cancel()
+        for index in jobs.indices where jobs[index].state == .running || jobs[index].state == .saving {
+            let wasSaving = jobs[index].state == .saving
+            jobs[index].state = .needsRetry
+            jobs[index].failureMessage = wasSaving
+                ? "相册保存未确认，请先检查相册；重试可能产生重复"
+                : "进入后台，精算已停止；原始照片已保留"
+            persistAfterMutation(index)
+        }
+    }
+
+    func resume(cameraIsLive: Bool) {
+        isForeground = true
+        cameraLive = cameraIsLive
+        pump()
+    }
+
+    private func isCancellation(_ error: Error) -> Bool {
+        if let engineError = error as? EngineError, case .cancelled = engineError { return true }
+        if let captureError = error as? CaptureError, case .cancelled = captureError { return true }
+        return false
+    }
+
+    @discardableResult
+    private func persistAfterMutation(_ index: Int) -> Error? {
+        do {
+            try store.save(jobs[index])
+            return nil
+        } catch {
+            jobs[index].state = .failed
+            jobs[index].failureMessage = "任务状态保存失败：\(error)"
+            lastEvent = jobs[index].failureMessage
+            do {
+                try store.save(jobs[index])
+            } catch {
+                persistenceSuspended = true
+                lastEvent = "任务与失败状态均未能落盘；已停止自动调度，请保留原片并显式重试：\(error)"
+            }
+            return error
+        }
+    }
+
+    private func pump() {
+        guard isForeground, !persistenceSuspended, pumpTask == nil,
+              let index = jobs.firstIndex(where: { $0.state == .queued || $0.state == .waitingMemory }) else { return }
+        guard memory.fits(cameraLive: cameraLive) else {
+            jobs[index].state = .waitingMemory
+            jobs[index].failureMessage = "等待足够内存；不会降低成片质量"
+            persistAfterMutation(index)
+            return
+        }
+        jobs[index].state = .running
+        jobs[index].failureMessage = nil
+        guard persistAfterMutation(index) == nil else { return }
+        let job = jobs[index]
+        pumpTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.pumpTask = nil
+                self.pump()
+            }
+            do {
+                if let current = self.jobs.firstIndex(where: { $0.id == job.id }),
+                   self.jobs[current].state == .running {
+                    self.jobs[current].state = .saving
+                    if self.persistAfterMutation(current) != nil { return }
+                }
+                let result = try await self.processor.process(job.source)
+                guard let current = self.jobs.firstIndex(where: { $0.id == job.id }) else {
+                    throw CaptureError.failed("任务在完成前已被移除；请检查相册")
+                }
+                let saved = try self.store.markSaved(self.jobs[current], asset: result.assetLocalIdentifier)
+                self.jobs[current] = saved
+                try self.store.delete(saved)
+                self.jobs.remove(at: current)
+                self.lastEvent = "已存入相册"
+                os_log("capture=%{public}@ elapsed_ms=%{public}.3f peak=%{public}llu engine=%{public}llu",
+                       log: .default, type: .info, job.id.uuidString,
+                       result.metrics.engineMilliseconds, result.metrics.peakFootprint, result.metrics.engineHeldBytes)
+            } catch {
+                if let current = self.jobs.firstIndex(where: { $0.id == job.id }) {
+                    if self.jobs[current].state != .needsRetry {
+                        let wasSaving = self.jobs[current].state == .saving || self.jobs[current].state == .saved
+                        self.jobs[current].state = self.isCancellation(error) ? .needsRetry : .failed
+                        self.jobs[current].failureMessage = wasSaving && !self.isCancellation(error)
+                            ? "保存可能已开始，请先检查相册；\(error)"
+                            : String(describing: error)
+                        self.persistAfterMutation(current)
+                    }
+                    if !self.persistenceSuspended {
+                        self.lastEvent = self.jobs[current].failureMessage ?? String(describing: error)
+                    }
+                } else {
+                    self.lastEvent = String(describing: error)
+                }
+            }
+        }
+    }
+
+#if DEBUG
+    func drainForTesting() async {
+        while true {
+            if let task = pumpTask {
+                await task.value
+                continue
+            }
+            if jobs.contains(where: { $0.state == .queued || $0.state == .waitingMemory }) {
+                pump()
+                if pumpTask != nil { continue }
+            }
+            break
+        }
+    }
+#endif
+}
