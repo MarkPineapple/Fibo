@@ -7,7 +7,7 @@ private enum PreviewAssetFixtureError: Error {
     case invalidBundle, invalidRecipe
 }
 
-private final class PreviewAssetFixture {
+final class PreviewAssetFixture {
     let temporaryRoot: URL
     let bundle: Bundle
     let recipeID = Daylight250D.id
@@ -18,7 +18,7 @@ private final class PreviewAssetFixture {
     let manifestURL: URL
     let lutURL: URL
 
-    init() throws {
+    init(lutValues: [Float]? = nil) throws {
         temporaryRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let bundleRoot = temporaryRoot.appendingPathComponent(
@@ -73,10 +73,22 @@ private final class PreviewAssetFixture {
             throw PreviewAssetFixtureError.invalidRecipe
         }
 
-        var floats: [Float] = []
-        floats.reserveCapacity(33 * 33 * 33 * 3)
-        for index in 0..<(33 * 33 * 33 * 3) {
-            floats.append(Float((index * 37) % 1009) / 1009)
+        let expectedValueCount = 33 * 33 * 33 * 3
+        let floats: [Float]
+        if let lutValues {
+            guard lutValues.count == expectedValueCount else {
+                throw PreviewAssetError.invalidResource(
+                    "test fixture requires exactly \(expectedValueCount) RGB floats"
+                )
+            }
+            floats = lutValues
+        } else {
+            var generated: [Float] = []
+            generated.reserveCapacity(expectedValueCount)
+            for index in 0..<expectedValueCount {
+                generated.append(Float((index * 37) % 1009) / 1009)
+            }
+            floats = generated
         }
         var lutData = Data()
         lutData.reserveCapacity(floats.count * MemoryLayout<Float>.size)

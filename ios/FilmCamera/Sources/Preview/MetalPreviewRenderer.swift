@@ -60,19 +60,42 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         let frame: LatestFrame
         let asset: PreviewAsset
         let uniforms: PreviewUniforms
+        let generation: UInt64
     }
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
     private let textureCache: CVMetalTextureCache
+    private let previewQueue = DispatchQueue(label: "org.spektralab.preview.texture-cache")
     private let lock = NSLock()
     private var latest: LatestFrame?
     private var asset: PreviewAsset?
     private var uniforms: PreviewUniforms?
     private weak var view: MTKView?
+    private var generation: UInt64 = 0
     private var lastRejection: String?
-    var rejectionHandler: (@Sendable (String) -> Void)?
+    private var rejectionStorage: (@Sendable (String) -> Void)?
+
+    var rejectionHandler: (@Sendable (String) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return rejectionStorage
+        }
+        set {
+            lock.lock()
+            rejectionStorage = newValue
+            lock.unlock()
+        }
+    }
+
+    // Explicit housekeeping only; no per-frame async closure or frame-state reset.
+    func flushTextureCache() {
+        previewQueue.async {
+            CVMetalTextureCacheFlush(self.textureCache, 0)
+        }
+    }
 
     init(device: MTLDevice, bundle: Bundle = .main) throws {
         guard let commandQueue = device.makeCommandQueue() else {
@@ -125,7 +148,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     func activate(_ asset: PreviewAsset) {
         lock.lock()
         self.asset = asset
-        if uniforms == nil { uniforms = Self.defaultUniforms(asset: asset) }
+        generation += 1
         lastRejection = nil
         lock.unlock()
         requestDraw()
@@ -134,6 +157,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     func update(uniforms: PreviewUniforms) {
         lock.lock()
         self.uniforms = uniforms
+        generation += 1
         lock.unlock()
         requestDraw()
     }
@@ -143,7 +167,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
             let incoming = try makeLatestFrame(frame)
             lock.lock()
             latest = incoming
-            lastRejection = nil
+            generation += 1
             lock.unlock()
             requestDraw()
         } catch {
@@ -153,10 +177,41 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
 
     func rejectPreviewFrame(reason: String) {
         lock.lock()
+        generation += 1
         latest = nil
-        lastRejection = reason
+        let handler = rejectionHandlerLocked(reason: reason)
         lock.unlock()
-        rejectionHandler?(reason)
+        notifyRejection(handler, reason: reason)
+    }
+
+    private func handleCommandFailure(reason: String, commandGeneration: UInt64) {
+        lock.lock()
+        guard commandGeneration == generation else {
+            lock.unlock()
+            return
+        }
+        latest = nil
+        let handler = rejectionHandlerLocked(reason: reason)
+        lock.unlock()
+        notifyRejection(handler, reason: reason)
+    }
+
+    private func rejectionHandlerLocked(
+        reason: String
+    ) -> (@Sendable (String) -> Void)? {
+        if lastRejection == reason { return nil }
+        lastRejection = reason
+        return rejectionStorage
+    }
+
+    private func notifyRejection(
+        _ handler: (@Sendable (String) -> Void)?,
+        reason: String
+    ) {
+        guard let handler else { return }
+        DispatchQueue.main.async {
+            handler(reason)
+        }
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -182,7 +237,10 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
                 drawable: drawable
             )
         } catch {
-            rejectPreviewFrame(reason: String(describing: error))
+            handleCommandFailure(
+                reason: String(describing: error),
+                commandGeneration: state.generation
+            )
         }
     }
 
@@ -190,9 +248,19 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         lock.lock()
         defer { lock.unlock() }
         guard let latest, let asset else { return nil }
-        var uniforms = uniforms ?? Self.defaultUniforms(asset: asset)
+        var uniforms = self.uniforms ?? Self.defaultUniforms(asset: asset)
+        uniforms.grainStrength = asset.grainStrength
+        uniforms.halationStrength = asset.halationStrength
+        uniforms.halationThreshold = asset.halationThreshold
+        uniforms.seed = asset.previewSeed
+        uniforms.halationRadius = asset.halationRadius
         uniforms.transferMode = latest.format.transfer.rawValue
-        return RenderState(frame: latest, asset: asset, uniforms: uniforms)
+        return RenderState(
+            frame: latest,
+            asset: asset,
+            uniforms: uniforms,
+            generation: generation
+        )
     }
 
     private static func defaultUniforms(asset: PreviewAsset) -> PreviewUniforms {
@@ -218,24 +286,26 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     }
 
     private func makeLatestFrame(_ frame: PreviewFrame) throws -> LatestFrame {
-        let y = try makePlane(
-            frame.pixelBuffer,
-            plane: 0,
-            format: .r8Unorm
-        )
-        let chroma = try makePlane(
-            frame.pixelBuffer,
-            plane: 1,
-            format: .rg8Unorm
-        )
-        return LatestFrame(
-            pixelBuffer: frame.pixelBuffer,
-            yReference: y.reference,
-            chromaReference: chroma.reference,
-            yTexture: y.texture,
-            chromaTexture: chroma.texture,
-            format: frame.format
-        )
+        try previewQueue.sync {
+            let y = try makePlane(
+                frame.pixelBuffer,
+                plane: 0,
+                format: .r8Unorm
+            )
+            let chroma = try makePlane(
+                frame.pixelBuffer,
+                plane: 1,
+                format: .rg8Unorm
+            )
+            return LatestFrame(
+                pixelBuffer: frame.pixelBuffer,
+                yReference: y.reference,
+                chromaReference: chroma.reference,
+                yTexture: y.texture,
+                chromaTexture: chroma.texture,
+                format: frame.format
+            )
+        }
     }
 
     private func makePlane(
@@ -297,9 +367,17 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
 
         let retainedFrame = state.frame
         let retainedAsset = state.asset
-        commands.addCompletedHandler { _ in
+        let commandGeneration = state.generation
+        commands.addCompletedHandler { [weak self] commands in
             withExtendedLifetime(retainedFrame) {}
             withExtendedLifetime(retainedAsset) {}
+            guard commands.status == .error || commands.error != nil else { return }
+            let detail = commands.error?.localizedDescription
+                ?? "command buffer status=\(commands.status.rawValue)"
+            self?.handleCommandFailure(
+                reason: String(describing: PreviewRendererError.metalFailure(detail)),
+                commandGeneration: commandGeneration
+            )
         }
         if let drawable { commands.present(drawable) }
         commands.commit()
@@ -362,7 +440,12 @@ extension MetalPreviewRenderer {
         let latest = try makeLatestFrame(frame)
         var frameUniforms = uniforms
         frameUniforms.transferMode = latest.format.transfer.rawValue
-        let state = RenderState(frame: latest, asset: asset, uniforms: frameUniforms)
+        let state = RenderState(
+            frame: latest,
+            asset: asset,
+            uniforms: frameUniforms,
+            generation: currentGenerationForTesting()
+        )
         let commands = try encode(
             state: state,
             renderPass: renderPass,
@@ -376,6 +459,40 @@ extension MetalPreviewRenderer {
             width: width,
             height: height
         )
+    }
+
+    var commandQueueForTesting: MTLCommandQueue { commandQueue }
+
+    func flushTextureCacheForTesting() {
+        previewQueue.sync {
+            CVMetalTextureCacheFlush(textureCache, 0)
+        }
+    }
+
+    func snapshotUniformsForTesting() -> PreviewUniforms? {
+        snapshot()?.uniforms
+    }
+
+    func currentGenerationForTesting() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    func activeAssetForTesting() -> PreviewAsset? {
+        lock.lock()
+        defer { lock.unlock() }
+        return asset
+    }
+
+    func hasLatestFrameForTesting() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return latest != nil
+    }
+
+    func simulateCommandFailureForTesting(reason: String, generation: UInt64) {
+        handleCommandFailure(reason: reason, commandGeneration: generation)
     }
 }
 #endif

@@ -446,6 +446,54 @@ class SourceContractTests(unittest.TestCase):
         ]:
             self.assertIn(token, renderer_tests)
 
+    def test_task5_review_flush_activation_rejection_and_gpu_gate(self):
+        renderer_path = HERE / "Sources/Preview/MetalPreviewRenderer.swift"
+        tests_path = HERE / "Tests/MetalPreviewRendererTests.swift"
+        asset_tests_path = HERE / "Tests/PreviewAssetTests.swift"
+        renderer = renderer_path.read_text(encoding="utf-8")
+        tests = tests_path.read_text(encoding="utf-8")
+        asset_tests = asset_tests_path.read_text(encoding="utf-8")
+        for token in [
+            "private let previewQueue", "previewQueue.sync", "previewQueue.async",
+            "CVMetalTextureCacheFlush(textureCache, 0)", "func flushTextureCache()",
+            "private var rejectionStorage", "var rejectionHandler:",
+            "private var generation: UInt64", "commandGeneration == generation",
+            "commands.status == .error", "commands.error != nil",
+            "handleCommandFailure", "lastRejection == reason",
+        ]:
+            self.assertIn(token, renderer)
+        consume = renderer[renderer.index("func consume(_ frame:"):]
+        consume = consume[:consume.index("func rejectPreviewFrame")]
+        self.assertNotIn("lastRejection = nil", consume)
+        activate = renderer[renderer.index("func activate(_ asset:"):]
+        activate = activate[:activate.index("func update(uniforms:")]
+        self.assertNotIn("defaultUniforms", activate)
+        snapshot = renderer[renderer.index("private func snapshot()"):]
+        snapshot = snapshot[:snapshot.index("private static func defaultUniforms")]
+        for field in [
+            "grainStrength", "halationStrength", "halationThreshold", "seed", "halationRadius",
+        ]:
+            self.assertIn(f"uniforms.{field} = asset.", snapshot)
+        self.assertIn("init(lutValues: [Float]? = nil)", asset_tests)
+        for token in [
+            "testActivatingNewAssetReplacesAllAssetUniformsAndPreservesUserControls",
+            "testStaleCommandFailureCannotClearNewFrameOrAsset",
+            "testRejectionIsDeduplicatedAndHandlerCanReenterRenderer",
+            "makeCornerLUTValues", "makeSharedEvent", "encodeWaitForEvent",
+            "XCTAssertNotEqual(oldCommand.commandBuffer.status, .completed)",
+            "flushTextureCacheForTesting", "event.signaledValue = 1",
+        ]:
+            self.assertIn(token, tests)
+        for name in [
+            "testEightLUTCornersPreserveRAxisFastestLayout",
+            "testIntermediateLUTPointMatchesCPUTrilinearWithinTwoBytes",
+        ]:
+            start = tests.index(f"func {name}()")
+            body = tests[start:tests.index("\n    func ", start + 1)]
+            self.assertIn("PreviewAssetFixture(lutValues: makeCornerLUTValues())", body)
+            self.assertIn("fixture.load(device: device)", body)
+            self.assertNotIn("makeAsset(", body)
+
 
 if __name__ == "__main__":
     unittest.main()

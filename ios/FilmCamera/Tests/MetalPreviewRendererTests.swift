@@ -25,7 +25,9 @@ final class MetalPreviewRendererTests: XCTestCase {
     func testEightLUTCornersPreserveRAxisFastestLayout() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try MetalPreviewRenderer(device: device)
-        let asset = try makeAsset(device: device, size: 2, colors: cornerColors)
+        let fixture = try PreviewAssetFixture(lutValues: makeCornerLUTValues())
+        defer { fixture.cleanup() }
+        let asset = try fixture.load(device: device)
         let uniforms = makeUniforms()
 
         let inputs = [
@@ -50,7 +52,9 @@ final class MetalPreviewRendererTests: XCTestCase {
     func testIntermediateLUTPointMatchesCPUTrilinearWithinTwoBytes() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try MetalPreviewRenderer(device: device)
-        let asset = try makeAsset(device: device, size: 2, colors: cornerColors)
+        let fixture = try PreviewAssetFixture(lutValues: makeCornerLUTValues())
+        defer { fixture.cleanup() }
+        let asset = try fixture.load(device: device)
         let neutral = Float(128) / 255
         let expected = cpuTrilinear(
             colors: cornerColors,
@@ -215,6 +219,100 @@ final class MetalPreviewRendererTests: XCTestCase {
         }
     }
 
+    func testActivatingNewAssetReplacesAllAssetUniformsAndPreservesUserControls() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let first = try makeAsset(
+            device: device, size: 2, colors: cornerColors,
+            previewSeed: 11, grainStrength: 0.1, halationStrength: 0.2,
+            halationThreshold: 0.3, halationRadius: 4
+        )
+        let second = try makeAsset(
+            device: device, size: 2, colors: cornerColors,
+            previewSeed: 22, grainStrength: 0.5, halationStrength: 0.6,
+            halationThreshold: 0.7, halationRadius: 8
+        )
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0.2, 0.4, 0.6) }
+        var controls = makeUniforms()
+        controls.exposureEV = 1.25
+        controls.flags = 9
+        renderer.activate(first)
+        renderer.update(uniforms: controls)
+        renderer.consume(frame)
+        renderer.activate(second)
+
+        let actual = try XCTUnwrap(renderer.snapshotUniformsForTesting())
+        XCTAssertEqual(actual.exposureEV, 1.25)
+        XCTAssertEqual(actual.flags, 9)
+        XCTAssertEqual(actual.grainStrength, second.grainStrength)
+        XCTAssertEqual(actual.halationStrength, second.halationStrength)
+        XCTAssertEqual(actual.halationThreshold, second.halationThreshold)
+        XCTAssertEqual(actual.seed, second.previewSeed)
+        XCTAssertEqual(actual.halationRadius, second.halationRadius)
+        XCTAssertEqual(actual.transferMode, frame.format.transfer.rawValue)
+    }
+
+    func testStaleCommandFailureCannotClearNewFrameOrAsset() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let oldAsset = try makeIdentityAsset(device: device, size: 2)
+        let newAsset = try makeAsset(device: device, size: 2, colors: cornerColors)
+        let oldFrame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(1, 0, 0) }
+        let newFrame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0, 1, 0) }
+        let unexpected = expectation(description: "stale command rejection")
+        unexpected.isInverted = true
+        renderer.rejectionHandler = { _ in unexpected.fulfill() }
+
+        renderer.activate(oldAsset)
+        renderer.consume(oldFrame)
+        let staleGeneration = renderer.currentGenerationForTesting()
+        renderer.activate(newAsset)
+        renderer.consume(newFrame)
+        renderer.simulateCommandFailureForTesting(
+            reason: "stale injected command failure",
+            generation: staleGeneration
+        )
+
+        XCTAssertTrue(renderer.activeAssetForTesting() === newAsset)
+        XCTAssertTrue(renderer.hasLatestFrameForTesting())
+        wait(for: [unexpected], timeout: 0.2)
+    }
+
+    func testRejectionIsDeduplicatedAndHandlerCanReenterRenderer() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0.2, 0.4, 0.6) }
+        renderer.activate(asset)
+        renderer.consume(frame)
+        let commandGeneration = renderer.currentGenerationForTesting()
+        let received = expectation(description: "one deduplicated rejection")
+        received.expectedFulfillmentCount = 1
+        received.assertForOverFulfill = true
+        renderer.rejectionHandler = { reason in
+            XCTAssertEqual(reason, "injected command failure")
+            renderer.update(uniforms: PreviewUniforms(
+                exposureEV: 0.5, grainStrength: 0, halationStrength: 0,
+                halationThreshold: 0, seed: 1, transferMode: 0, flags: 3,
+                halationRadius: 0
+            ))
+            renderer.consume(frame)
+            received.fulfill()
+        }
+
+        renderer.simulateCommandFailureForTesting(
+            reason: "injected command failure", generation: commandGeneration
+        )
+        renderer.simulateCommandFailureForTesting(
+            reason: "injected command failure", generation: commandGeneration
+        )
+        wait(for: [received], timeout: 1)
+        let drained = expectation(description: "main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 1)
+        XCTAssertTrue(renderer.hasLatestFrameForTesting())
+    }
+
     func testOldCommandRetainsFrameAndAssetAcrossActivationAndModelRelease() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try MetalPreviewRenderer(device: device)
@@ -223,6 +321,10 @@ final class MetalPreviewRendererTests: XCTestCase {
         var frame: PreviewFrame? = try makeFrame(width: 8, height: 8) { _, _ in
             SIMD3(1, 0, 0)
         }
+        let event = try XCTUnwrap(device.makeSharedEvent())
+        let blocker = try XCTUnwrap(renderer.commandQueueForTesting.makeCommandBuffer())
+        blocker.encodeWaitForEvent(event, value: 1)
+        blocker.commit()
         renderer.activate(oldAsset!)
         let oldCommand = try renderer.renderOffscreenForTesting(
             frame: frame!,
@@ -231,13 +333,18 @@ final class MetalPreviewRendererTests: XCTestCase {
             orientation: .landscapeRight,
             outputSize: CGSize(width: 1, height: 1)
         )
+        XCTAssertNotEqual(oldCommand.commandBuffer.status, .completed)
         renderer.activate(newAsset)
         oldAsset = nil
         frame = nil
+        renderer.flushTextureCacheForTesting()
+        XCTAssertNotEqual(oldCommand.commandBuffer.status, .completed)
 
+        event.signaledValue = 1
         let data = try waitAndRead(oldCommand)
         assertRGB(data, x: 0, y: 0, width: 1, expected: SIMD3(1, 0, 0), accuracy: 2)
         withExtendedLifetime(newAsset) {}
+        withExtendedLifetime(blocker) {}
     }
 
     @MainActor
@@ -292,10 +399,36 @@ final class MetalPreviewRendererTests: XCTestCase {
         return try makeAsset(device: device, size: size, colors: colors)
     }
 
+    private func makeCornerLUTValues() -> [Float] {
+        var values: [Float] = []
+        values.reserveCapacity(33 * 33 * 33 * 3)
+        for blue in 0..<33 {
+            for green in 0..<33 {
+                for red in 0..<33 {
+                    let color = cpuTrilinear(
+                        colors: cornerColors,
+                        coordinate: SIMD3(
+                            Float(red) / 32,
+                            Float(green) / 32,
+                            Float(blue) / 32
+                        )
+                    )
+                    values.append(contentsOf: [color.x, color.y, color.z])
+                }
+            }
+        }
+        return values
+    }
+
     private func makeAsset(
         device: MTLDevice,
         size: Int,
-        colors: [SIMD3<Float>]
+        colors: [SIMD3<Float>],
+        previewSeed: UInt32 = 1,
+        grainStrength: Float = 0,
+        halationStrength: Float = 0,
+        halationThreshold: Float = 0,
+        halationRadius: UInt32 = 0
     ) throws -> PreviewAsset {
         XCTAssertEqual(colors.count, size * size * size)
         let descriptor = MTLTextureDescriptor.texture3DDescriptor(
@@ -327,11 +460,11 @@ final class MetalPreviewRendererTests: XCTestCase {
         }
         return PreviewAsset(
             recipeID: "test.only",
-            previewSeed: 1,
-            grainStrength: 0,
-            halationStrength: 0,
-            halationThreshold: 0,
-            halationRadius: 0,
+            previewSeed: previewSeed,
+            grainStrength: grainStrength,
+            halationStrength: halationStrength,
+            halationThreshold: halationThreshold,
+            halationRadius: halationRadius,
             lutTexture: texture
         )
     }
