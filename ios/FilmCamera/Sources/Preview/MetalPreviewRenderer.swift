@@ -177,6 +177,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
             latest = incoming
             generation += 1
             rejectionToken += 1
+            lastRejection = nil
             lock.unlock()
             requestDraw()
         } catch {

@@ -327,6 +327,37 @@ final class MetalPreviewRendererTests: XCTestCase {
     }
 
     @MainActor
+    func testSameRejectionAfterValidFrameIsDeliveredExactlyOnce() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        let oldFrame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(1, 0, 0) }
+        let newFrame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0, 1, 0) }
+        renderer.activate(asset)
+        renderer.consume(oldFrame)
+        let firstFailedGeneration = renderer.currentGenerationForTesting()
+        let received = expectation(description: "exactly one current F rejection")
+        received.expectedFulfillmentCount = 1
+        received.assertForOverFulfill = true
+        renderer.rejectionHandler = { reason in
+            XCTAssertEqual(reason, "F")
+            received.fulfill()
+        }
+
+        renderer.simulateCommandFailureForTesting(
+            reason: "F", generation: firstFailedGeneration
+        )
+        renderer.consume(newFrame)
+        let secondFailedGeneration = renderer.currentGenerationForTesting()
+        renderer.simulateCommandFailureForTesting(
+            reason: "F", generation: secondFailedGeneration
+        )
+        let drained = expectation(description: "same rejection main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [received, drained], timeout: 1)
+    }
+
+    @MainActor
     func testQueuedRejectionIsSupersededByNewRejectionBeforeMainDelivery() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try MetalPreviewRenderer(device: device)

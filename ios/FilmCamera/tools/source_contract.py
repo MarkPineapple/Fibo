@@ -466,8 +466,10 @@ class SourceContractTests(unittest.TestCase):
             self.assertIn(token, renderer)
         consume = renderer[renderer.index("func consume(_ frame:"):]
         consume = consume[:consume.index("func rejectPreviewFrame")]
-        self.assertNotIn("lastRejection = nil", consume)
+        self.assertIn("lastRejection = nil", consume)
         self.assertIn("rejectionToken += 1", consume)
+        self.assertLess(consume.index("rejectionToken += 1"), consume.index("lastRejection = nil"))
+        self.assertLess(consume.index("lastRejection = nil"), consume.index("lock.unlock()"))
         activate_for_delivery = renderer[renderer.index("func activate(_ asset:"):]
         activate_for_delivery = activate_for_delivery[:activate_for_delivery.index("func update(uniforms:")]
         self.assertIn("rejectionToken += 1", activate_for_delivery)
@@ -494,6 +496,7 @@ class SourceContractTests(unittest.TestCase):
             "testRejectionIsDeduplicatedAndHandlerCanReenterRenderer",
             "testQueuedRejectionIsInvalidatedByActivationBeforeMainDelivery",
             "testQueuedRejectionIsInvalidatedByNewFrameBeforeMainDelivery",
+            "testSameRejectionAfterValidFrameIsDeliveredExactlyOnce",
             "testQueuedRejectionIsSupersededByNewRejectionBeforeMainDelivery",
             "makeCornerLUTValues", "makeSharedEvent", "encodeWaitForEvent",
             "XCTAssertNotEqual(oldCommand.commandBuffer.status, .completed)",
