@@ -32,6 +32,7 @@ final class MemoryPolicySpy: CaptureMemoryBudgeting {
 final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
     private let lock = NSLock()
     private let holdUntilCancel: Bool
+    private let holdFirstUntilRelease: Bool
     private let afterPrepare: (() -> Void)?
     private var active = 0
     private var maximum = 0
@@ -43,8 +44,10 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
     private var waiting: CheckedContinuation<Void, Error>?
     private var startObserver: CheckedContinuation<Void, Never>?
 
-    init(holdUntilCancel: Bool = false, afterPrepare: (() -> Void)? = nil) {
+    init(holdUntilCancel: Bool = false, holdFirstUntilRelease: Bool = false,
+         afterPrepare: (() -> Void)? = nil) {
         self.holdUntilCancel = holdUntilCancel
+        self.holdFirstUntilRelease = holdFirstUntilRelease
         self.afterPrepare = afterPrepare
     }
 
@@ -75,6 +78,14 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         }
     }
 
+    func releaseFirst() {
+        lock.lock()
+        let continuation = waiting
+        waiting = nil
+        lock.unlock()
+        continuation?.resume()
+    }
+
     func process(_ source: CapturedSource, operation: UUID) async throws -> ProcessedCapture {
         lock.lock()
         active += 1
@@ -84,6 +95,7 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         nextError = nil
         let wasPrepared = preparedOperations.contains(operation)
         let wasCancelled = cancelledOperations.contains(operation)
+        let shouldHold = (holdUntilCancel || holdFirstUntilRelease) && maximum == 1
         let observer = startObserver
         startObserver = nil
         lock.unlock()
@@ -106,7 +118,7 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
             observer?.resume()
             throw failure
         }
-        if holdUntilCancel {
+        if shouldHold {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
                 waiting = continuation
@@ -125,8 +137,11 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
     func cancel() {
         lock.lock()
         for operation in preparedOperations { cancelledOperations.insert(operation) }
-        let continuation = waiting
-        waiting = nil
+        var continuation: CheckedContinuation<Void, Error>?
+        if !holdFirstUntilRelease {
+            continuation = waiting
+            waiting = nil
+        }
         lock.unlock()
         continuation?.resume(throwing: EngineError.cancelled)
     }

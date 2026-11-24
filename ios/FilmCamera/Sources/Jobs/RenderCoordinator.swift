@@ -120,16 +120,16 @@ final class RenderCoordinator {
                 self.pump()
             }
             do {
-                guard let current = self.jobs.firstIndex(where: { $0.id == job.id }),
-                      self.jobs[current].state == .running,
-                      self.isForeground else { return }
+                guard let current = self.jobs.firstIndex(where: {
+                    $0.id == job.id && $0.attempt == job.attempt
+                }), self.jobs[current].state == .running, self.isForeground else { return }
                 self.jobs[current].state = .saving
                 if self.persistAfterMutation(current) != nil { return }
                 self.processor.prepare(job.id)
                 let result = try await self.processor.process(job.source, operation: job.id)
-                guard let completedCurrent = self.jobs.firstIndex(where: { $0.id == job.id }) else {
-                    throw CaptureError.failed("任务在完成前已被移除；请检查相册")
-                }
+                guard let completedCurrent = self.jobs.firstIndex(where: {
+                    $0.id == job.id && $0.attempt == job.attempt
+                }) else { return }
                 let saved = try self.store.markSaved(self.jobs[completedCurrent], asset: result.assetLocalIdentifier)
                 self.jobs[completedCurrent] = saved
                 try self.store.delete(saved)
@@ -139,20 +139,19 @@ final class RenderCoordinator {
                        log: .default, type: .info, job.id.uuidString,
                        result.metrics.engineMilliseconds, result.metrics.peakFootprint, result.metrics.engineHeldBytes)
             } catch {
-                if let current = self.jobs.firstIndex(where: { $0.id == job.id }) {
-                    if self.jobs[current].state != .needsRetry {
-                        let wasSaving = self.jobs[current].state == .saving || self.jobs[current].state == .saved
-                        self.jobs[current].state = self.isCancellation(error) ? .needsRetry : .failed
-                        self.jobs[current].failureMessage = wasSaving && !self.isCancellation(error)
-                            ? "保存可能已开始，请先检查相册；\(error)"
-                            : String(describing: error)
-                        self.persistAfterMutation(current)
-                    }
-                    if !self.persistenceSuspended {
-                        self.lastEvent = self.jobs[current].failureMessage ?? String(describing: error)
-                    }
-                } else {
-                    self.lastEvent = String(describing: error)
+                guard let current = self.jobs.firstIndex(where: {
+                    $0.id == job.id && $0.attempt == job.attempt
+                }) else { return }
+                if self.jobs[current].state != .needsRetry {
+                    let wasSaving = self.jobs[current].state == .saving || self.jobs[current].state == .saved
+                    self.jobs[current].state = self.isCancellation(error) ? .needsRetry : .failed
+                    self.jobs[current].failureMessage = wasSaving && !self.isCancellation(error)
+                        ? "保存可能已开始，请先检查相册；\(error)"
+                        : String(describing: error)
+                    self.persistAfterMutation(current)
+                }
+                if !self.persistenceSuspended {
+                    self.lastEvent = self.jobs[current].failureMessage ?? String(describing: error)
                 }
             }
         }
