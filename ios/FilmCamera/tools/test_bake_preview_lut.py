@@ -313,5 +313,107 @@ class PreviewBakeTests(unittest.TestCase):
                 self.assertTrue(all(delta["lut_mode"] is True for _, delta in engine.opened))
 
 
+    def test_second_replace_failure_restores_old_pair_and_preserves_other_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            old_data = synthetic_lut_bytes()
+            bake.write_assets(output, RECIPE, old_data, "old-build")
+            lut_path = output / "original.daylight_250d.rgba32f"
+            manifest_path = output / "original.daylight_250d.json"
+            old_manifest = manifest_path.read_bytes()
+            other = output / "another-recipe.json"
+            other.write_bytes(b"do not touch")
+            new_data = np.full(33 ** 3 * 3, 0.125, dtype="<f4").tobytes()
+            real_replace = bake.os.replace
+            calls = 0
+
+            def fail_second_replace(source, destination):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("injected second replace failure")
+                return real_replace(source, destination)
+
+            with mock.patch.object(bake.os, "replace", new=fail_second_replace):
+                with self.assertRaisesRegex(OSError, "injected second replace"):
+                    bake.write_assets(output, RECIPE, new_data, "new-build")
+
+            self.assertEqual(old_data, lut_path.read_bytes())
+            self.assertEqual(old_manifest, manifest_path.read_bytes())
+            self.assertEqual(b"do not touch", other.read_bytes())
+            self.assertEqual("old-build", bake.check_assets(RECIPE, output)["engine_build_info"])
+            self.assertEqual(3, calls, "the third replace should restore the old LUT")
+            self.assertEqual([], [path for path in output.iterdir() if path.suffix == ".tmp"])
+
+    def test_failed_first_write_leaves_no_partial_assets(self):
+        for fail_at in (1, 2):
+            with self.subTest(fail_at=fail_at), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / "assets"
+                real_replace = bake.os.replace
+                calls = 0
+
+                def fail_selected_replace(source, destination):
+                    nonlocal calls
+                    calls += 1
+                    if calls == fail_at:
+                        raise OSError(f"injected replace {fail_at} failure")
+                    return real_replace(source, destination)
+
+                with mock.patch.object(bake.os, "replace", new=fail_selected_replace):
+                    with self.assertRaisesRegex(OSError, f"injected replace {fail_at}"):
+                        bake.write_assets(output, RECIPE, synthetic_lut_bytes(), "new-build")
+                self.assertEqual([], list(output.iterdir()))
+
+    def test_rollback_failure_reports_both_manual_recovery_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            bake.write_assets(output, RECIPE, synthetic_lut_bytes(), "old-build")
+            lut_path = output / "original.daylight_250d.rgba32f"
+            manifest_path = output / "original.daylight_250d.json"
+            real_replace = bake.os.replace
+            calls = 0
+
+            def fail_replace_and_rollback(source, destination):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError("injected second replace failure")
+                if calls == 3:
+                    raise OSError("injected rollback failure")
+                return real_replace(source, destination)
+
+            with mock.patch.object(bake.os, "replace", new=fail_replace_and_rollback):
+                with self.assertRaises(RuntimeError) as caught:
+                    bake.write_assets(
+                        output, RECIPE,
+                        np.full(33 ** 3 * 3, 0.125, dtype="<f4").tobytes(),
+                        "new-build",
+                    )
+            message = str(caught.exception)
+            self.assertIn("manual recovery", message)
+            self.assertIn("injected second replace failure", message)
+            self.assertIn("injected rollback failure", message)
+            self.assertIn(str(lut_path), message)
+            self.assertIn(str(manifest_path), message)
+
+    def test_cleanup_failure_does_not_mask_replace_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            real_unlink = Path.unlink
+
+            def fail_temporary_cleanup(path, *args, **kwargs):
+                if path.suffix == ".tmp":
+                    raise OSError("injected cleanup failure")
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch.object(bake.os, "replace",
+                                   side_effect=OSError("original replace failure")), \
+                    mock.patch.object(Path, "unlink", new=fail_temporary_cleanup):
+                with self.assertRaisesRegex(OSError, "original replace failure"):
+                    bake.write_assets(output, RECIPE, synthetic_lut_bytes(), "new-build")
+            self.assertFalse((output / "original.daylight_250d.rgba32f").exists())
+            self.assertFalse((output / "original.daylight_250d.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

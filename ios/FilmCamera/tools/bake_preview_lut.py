@@ -192,6 +192,16 @@ def verify_pointwise(engine, atlas: np.ndarray, baked: np.ndarray,
         )
 
 
+def _cleanup_temporary(temporary: Path | None) -> None:
+    if temporary is None:
+        return
+    try:
+        temporary.unlink(missing_ok=True)
+    except OSError:
+        # Cleanup is best effort and must never replace the transaction error.
+        pass
+
+
 def _stage_file(destination: Path, data: bytes) -> Path:
     descriptor, name = tempfile.mkstemp(
         dir=destination.parent, prefix=f".{destination.name}.", suffix=".tmp")
@@ -202,9 +212,20 @@ def _stage_file(destination: Path, data: bytes) -> Path:
             stream.flush()
             os.fsync(stream.fileno())
     except Exception:
-        temporary.unlink(missing_ok=True)
+        _cleanup_temporary(temporary)
         raise
     return temporary
+
+
+def _restore_file(destination: Path, old_data: bytes | None) -> None:
+    if old_data is None:
+        destination.unlink(missing_ok=True)
+        return
+    temporary = _stage_file(destination, old_data)
+    try:
+        os.replace(temporary, destination)
+    finally:
+        _cleanup_temporary(temporary)
 
 
 def write_assets(output_dir: str | os.PathLike[str],
@@ -221,19 +242,48 @@ def write_assets(output_dir: str | os.PathLike[str],
     output_dir.mkdir(parents=True, exist_ok=True)
     lut_path = output_dir / manifest["lut_file"]
     manifest_path = output_dir / f"{recipe['id']}.json"
+    try:
+        old_lut = lut_path.read_bytes()
+    except FileNotFoundError:
+        old_lut = None
+    try:
+        old_manifest = manifest_path.read_bytes()
+    except FileNotFoundError:
+        old_manifest = None
+    previous = {lut_path: old_lut, manifest_path: old_manifest}
+
     lut_temporary = None
     manifest_temporary = None
+    replaced = []
     try:
         lut_temporary = _stage_file(lut_path, lut_bytes)
         manifest_temporary = _stage_file(manifest_path, manifest_bytes)
+        # Separate directory entries cannot be swapped atomically as a pair.
+        # Roll back every completed replacement before surfacing a failure.
         os.replace(lut_temporary, lut_path)
         lut_temporary = None
+        replaced.append(lut_path)
         os.replace(manifest_temporary, manifest_path)
         manifest_temporary = None
+        replaced.append(manifest_path)
+    except Exception as transaction_error:
+        rollback_errors = []
+        for destination in reversed(replaced):
+            try:
+                _restore_file(destination, previous[destination])
+            except Exception as rollback_error:
+                rollback_errors.append(f"{destination}: {rollback_error}")
+        if rollback_errors:
+            raise RuntimeError(
+                "preview asset transaction failed and rollback was incomplete; "
+                f"manual recovery paths: LUT={lut_path}; manifest={manifest_path}; "
+                f"original error: {transaction_error}; "
+                f"rollback errors: {'; '.join(rollback_errors)}"
+            ) from transaction_error
+        raise
     finally:
-        for temporary in (lut_temporary, manifest_temporary):
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        _cleanup_temporary(lut_temporary)
+        _cleanup_temporary(manifest_temporary)
     return manifest
 
 
