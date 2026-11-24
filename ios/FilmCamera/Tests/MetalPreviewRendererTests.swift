@@ -138,6 +138,73 @@ final class MetalPreviewRendererTests: XCTestCase {
         XCTAssertEqual(first, second)
     }
 
+    func testFixedSeedEffectsRenderIdenticallyTwice() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeAsset(
+            device: device, size: 2, colors: cornerColors,
+            previewSeed: 250003, grainStrength: 0.20, halationStrength: 0.35,
+            halationThreshold: 0.20, halationRadius: 1
+        )
+        let frame = try makeFrame(width: 16, height: 16) { x, y in
+            SIMD3(Float(x) / 15, Float(y) / 15, Float(x + y) / 30)
+        }
+        let uniforms = makeEffectUniforms(seed: asset.previewSeed, flags: 0b11)
+        let first = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset, uniforms: uniforms,
+            outputSize: CGSize(width: 16, height: 16)
+        )
+        let second = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset, uniforms: uniforms,
+            outputSize: CGSize(width: 16, height: 16)
+        )
+        XCTAssertEqual(first, second)
+    }
+
+    func testSeedChangesGrainButNotBaseLUTOrHalation() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeAsset(
+            device: device, size: 2, colors: cornerColors,
+            previewSeed: 250003, grainStrength: 0.20, halationStrength: 0.35,
+            halationThreshold: 0.20, halationRadius: 1
+        )
+        let frame = try makeFrame(width: 16, height: 16) { x, y in
+            SIMD3(Float(x) / 15, Float(y) / 15, Float(x + y) / 30)
+        }
+        let size = CGSize(width: 16, height: 16)
+
+        let grainA = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset,
+            uniforms: makeEffectUniforms(seed: 250003, flags: 0b01), outputSize: size
+        )
+        let grainB = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset,
+            uniforms: makeEffectUniforms(seed: 250004, flags: 0b01), outputSize: size
+        )
+        XCTAssertNotEqual(grainA, grainB)
+
+        let baseA = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset,
+            uniforms: makeEffectUniforms(seed: 250003, flags: 0), outputSize: size
+        )
+        let baseB = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset,
+            uniforms: makeEffectUniforms(seed: 250004, flags: 0), outputSize: size
+        )
+        XCTAssertEqual(baseA, baseB)
+
+        let halationA = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset,
+            uniforms: makeEffectUniforms(seed: 250003, flags: 0b10), outputSize: size
+        )
+        let halationB = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset,
+            uniforms: makeEffectUniforms(seed: 250004, flags: 0b10), outputSize: size
+        )
+        XCTAssertEqual(halationA, halationB)
+    }
+
     func testQuarterTurnsAndAspectFillMatchExpectedVertices() throws {
         let source = CGSize(width: 16, height: 8)
         let landscape = PreviewGeometry.vertices(
@@ -456,6 +523,40 @@ final class MetalPreviewRendererTests: XCTestCase {
     }
 
     @MainActor
+    func testQualityUpdatesOnlyMetalDrawableScale() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let view = MetalCameraPreviewView(
+            frame: CGRect(x: 0, y: 0, width: 200, height: 100),
+            device: nil
+        )
+        view.contentScaleFactor = 2
+        renderer.attach(to: view)
+
+        let reducedQuality = PreviewQualityPolicy.resolve(
+            thermalState: .critical,
+            memoryWarning: false
+        )
+        renderer.update(quality: reducedQuality)
+        let reduced = expectation(description: "reduced drawable applied")
+        DispatchQueue.main.async { reduced.fulfill() }
+        wait(for: [reduced], timeout: 1)
+        XCTAssertEqual(view.drawableSize.width, 240)
+        XCTAssertEqual(view.drawableSize.height, 120)
+
+        let restoredQuality = PreviewQualityPolicy.resolve(
+            thermalState: .nominal,
+            memoryWarning: false
+        )
+        renderer.update(quality: restoredQuality)
+        let restored = expectation(description: "full drawable restored")
+        DispatchQueue.main.async { restored.fulfill() }
+        wait(for: [restored], timeout: 1)
+        XCTAssertEqual(view.drawableSize.width, 400)
+        XCTAssertEqual(view.drawableSize.height, 200)
+    }
+
+    @MainActor
     func testMetalViewUsesDisplayP3AndOrientationAttachesToGenericUIView() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try MetalPreviewRenderer(device: device)
@@ -487,6 +588,19 @@ final class MetalPreviewRendererTests: XCTestCase {
             transferMode: 0,
             flags: 0,
             halationRadius: 0
+        )
+    }
+
+    private func makeEffectUniforms(seed: UInt32, flags: UInt32) -> PreviewUniforms {
+        PreviewUniforms(
+            exposureEV: 0,
+            grainStrength: 0.20,
+            halationStrength: 0.35,
+            halationThreshold: 0.20,
+            seed: seed,
+            transferMode: 0,
+            flags: flags,
+            halationRadius: 1
         )
     }
 

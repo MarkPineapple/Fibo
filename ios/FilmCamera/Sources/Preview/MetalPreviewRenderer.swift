@@ -78,6 +78,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private var latest: LatestFrame?
     private var asset: PreviewAsset?
     private var uniforms: PreviewUniforms?
+    private var drawableScale: Double = 1
     private weak var view: MTKView?
     private var generation: UInt64 = 0
     private var lastRejection: String?
@@ -150,6 +151,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         lock.lock()
         self.view = view
         lock.unlock()
+        updateDrawableSize(for: view)
     }
 
     func activate(_ asset: PreviewAsset) {
@@ -168,6 +170,29 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         generation += 1
         lock.unlock()
         requestDraw()
+    }
+
+    func update(quality: PreviewQuality) {
+        lock.lock()
+        drawableScale = quality.drawableScale
+        let view = self.view
+        lock.unlock()
+        DispatchQueue.main.async { [weak self, weak view] in
+            guard let self, let view else { return }
+            self.updateDrawableSize(for: view)
+            view.setNeedsDisplay()
+        }
+    }
+
+    private func updateDrawableSize(for view: MTKView) {
+        lock.lock()
+        let scale = CGFloat(drawableScale)
+        lock.unlock()
+        let size = CGSize(
+            width: (view.bounds.width * view.contentScaleFactor * scale).rounded(),
+            height: (view.bounds.height * view.contentScaleFactor * scale).rounded()
+        )
+        if view.drawableSize != size { view.drawableSize = size }
     }
 
     func consume(_ frame: PreviewFrame) {
@@ -232,6 +257,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     }
 
     func draw(in view: MTKView) {
+        updateDrawableSize(for: view)
         guard let state = snapshot(),
               view.drawableSize.width > 0,
               view.drawableSize.height > 0,

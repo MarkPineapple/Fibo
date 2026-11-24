@@ -10,6 +10,27 @@ struct PreviewUniforms: Equatable, Sendable {
     var transferMode: UInt32
     var flags: UInt32
     var halationRadius: UInt32
+
+    static func make(
+        settings: CaptureSettings,
+        quality: PreviewQuality,
+        seed: UInt32
+    ) -> PreviewUniforms {
+        var flags: UInt32 = 0
+        if settings.grainEnabled { flags |= 1 }
+        if settings.halationEnabled { flags |= 2 }
+        if !quality.effectsAllowed { flags &= ~UInt32(0b11) }
+        return PreviewUniforms(
+            exposureEV: Float(settings.exposureCompensationEV),
+            grainStrength: 0,
+            halationStrength: 0,
+            halationThreshold: 0,
+            seed: seed,
+            transferMode: 0,
+            flags: flags,
+            halationRadius: 0
+        )
+    }
 }
 
 struct PreviewVertex: Equatable {

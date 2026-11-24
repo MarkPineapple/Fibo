@@ -102,4 +102,41 @@ final class RecipeAndSettingsTests: XCTestCase {
         let second = SettingsStore(defaults: defaults)
         XCTAssertEqual(second.settings, CaptureSettings(exposureCompensationEV: -2, grainEnabled: false, halationEnabled: false))
     }
+
+    func testQualityChangesOnlyPreviewUniformsAndFullWireIsUnaffected() throws {
+        let settings = CaptureSettings(
+            exposureCompensationEV: 1.0,
+            grainEnabled: true,
+            halationEnabled: true
+        )
+        let before = try Daylight250D.wire(settings: settings, grainSeed: 42)
+        let quality = PreviewQualityPolicy.resolve(
+            thermalState: .critical,
+            memoryWarning: true
+        )
+        let uniforms = PreviewUniforms.make(
+            settings: settings,
+            quality: quality,
+            seed: 250003
+        )
+        let after = try Daylight250D.wire(settings: settings, grainSeed: 42)
+
+        XCTAssertFalse(quality.effectsAllowed)
+        XCTAssertLessThan(quality.drawableScale, 1)
+        XCTAssertEqual(uniforms.flags & 0b11, 0)
+        XCTAssertEqual(uniforms.exposureEV, 1.0)
+        XCTAssertEqual(uniforms.seed, 250003)
+        XCTAssertEqual(before, after)
+
+        let wire = try XCTUnwrap(after.data(using: .utf8))
+        let object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: wire) as? [String: Any]
+        )
+        XCTAssertEqual(object["grain_seed"] as? Int, 42)
+        XCTAssertEqual(object["grain_active"] as? Bool, true)
+        XCTAssertEqual(object["grain_sublayers_active"] as? Bool, true)
+        XCTAssertEqual(object["halation_active"] as? Bool, true)
+        XCTAssertEqual(object["glare_active"] as? Bool, true)
+        XCTAssertEqual(object["exposure_compensation_ev"] as? Double, 1.0)
+    }
 }

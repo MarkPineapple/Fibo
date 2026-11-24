@@ -292,30 +292,27 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn('{"Display P3", Cctf::Srgb}', colour)
         self.assertIn('{"ITU-R BT.709", Cctf::Bt}', colour)
 
-        fragment = preview[preview.index("fragment float4 previewFragment"):]
+        look_at = preview[preview.index("inline float3 lookAt("):]
+        look_at = look_at[:look_at.index("fragment float4 previewFragment")]
         ordered = [
             "float3 ycc =", "rgb.r = ycc.x + kFullRange709[2]",
             "float3 linear = float3(", "exp2(uniforms.exposureEV)",
             "float3 encoded = clamp(float3(", "cctf_encode_mode(linear.r, 0u)",
             "float3 coordinate =", "lut.sample(lutSampler, coordinate)",
-            "return float4(graded, 1.0f)",
+            "return graded;",
         ]
-        positions = [fragment.index(token) for token in ordered]
+        positions = [look_at.index(token) for token in ordered]
         self.assertEqual(sorted(positions), positions)
-        self.assertEqual(3, fragment.count("cctf_decode_mode(rgb."))
-        self.assertEqual(3, fragment.count("cctf_encode_mode(linear."))
+        self.assertEqual(3, look_at.count("cctf_decode_mode(rgb."))
+        self.assertEqual(3, look_at.count("cctf_encode_mode(linear."))
         for token in ("1.5748f", "-0.187324f", "-0.468124f", "1.8556f"):
             self.assertIn(token, preview)
         for token in [
-            "chroma.x - 0.5f", "chroma.y - 0.5f", "filter::linear",
-            "address::clamp_to_edge", "lut.get_width()",
+            "chroma.x - 0.5f", "chroma.y - 0.5f", "lut.get_width()",
         ]:
-            self.assertIn(token, fragment)
-        for disabled in [
-            "uniforms.flags", "uniforms.grainStrength", "uniforms.halationStrength",
-            "uniforms.halationThreshold", "uniforms.seed", "uniforms.halationRadius",
-        ]:
-            self.assertNotIn(disabled, fragment)
+            self.assertIn(token, look_at)
+        for token in ["filter::linear", "address::clamp_to_edge"]:
+            self.assertIn(token, preview)
 
         production = "\n".join(
             [preview] + [path.read_text(encoding="utf-8")
@@ -334,7 +331,8 @@ class SourceContractTests(unittest.TestCase):
         swift = types_path.read_text(encoding="utf-8")
         tests = test_path.read_text(encoding="utf-8")
         metal_match = re.search(r"struct PreviewUniforms\s*\{(.*?)\};", preview, re.S)
-        swift_match = re.search(r"struct PreviewUniforms[^{]*\{(.*?)\n\}", swift, re.S)
+        swift_match = re.search(
+            r"struct PreviewUniforms[^{]*\{(.*?)\n    static func make\(", swift, re.S)
         self.assertIsNotNone(metal_match)
         self.assertIsNotNone(swift_match)
         metal_fields = re.findall(r"^\s*(float|uint)\s+(\w+);", metal_match.group(1), re.M)
@@ -512,6 +510,84 @@ class SourceContractTests(unittest.TestCase):
             self.assertIn("PreviewAssetFixture(lutValues: makeCornerLUTValues())", body)
             self.assertIn("fixture.load(device: device)", body)
             self.assertNotIn("makeAsset(", body)
+
+    def test_task6_deterministic_effects_preview_quality_and_full_isolation(self):
+        quality_path = HERE / "Sources/Preview/PreviewQualityPolicy.swift"
+        quality_tests_path = HERE / "Tests/PreviewQualityPolicyTests.swift"
+        for path in [quality_path, quality_tests_path]:
+            self.assertTrue(path.is_file(), f"missing Task 6 file: {path}")
+        quality = quality_path.read_text(encoding="utf-8")
+        quality_tests = quality_tests_path.read_text(encoding="utf-8")
+        for token in [
+            "struct PreviewQuality: Equatable, Sendable", "let effectsAllowed: Bool",
+            "let drawableScale: Double", "thermalState == .critical || memoryWarning",
+            "effectsAllowed: false, drawableScale: 0.60", "thermalState == .serious",
+            "effectsAllowed: false, drawableScale: 1.0", "effectsAllowed: true, drawableScale: 1.0",
+        ]:
+            self.assertIn(token, quality)
+        for token in [
+            "testNominalAndFairAllowEffectsAtFullDrawableScale",
+            "testSeriousDisablesEffectsWithoutReducingDrawableScale",
+            "testCriticalAndMemoryWarningReducePreviewAndRecoveryRestoresCurrentThermalScale",
+            "testUniformFlagsFollowUserSwitchesAndQualityCanOnlyClearThem",
+        ]:
+            self.assertIn(token, quality_tests)
+
+        types = (HERE / "Sources/Preview/PreviewTypes.swift").read_text(encoding="utf-8")
+        make = types[types.index("static func make("):]
+        make = make[:make.index("struct PreviewVertex")]
+        for token in [
+            "settings: CaptureSettings", "quality: PreviewQuality", "seed: UInt32",
+            "if settings.grainEnabled", "flags |= 1", "if settings.halationEnabled",
+            "flags |= 2", "if !quality.effectsAllowed", "flags &= ~UInt32(0b11)",
+        ]:
+            self.assertIn(token, make)
+
+        shader = (HERE / "PreviewShaders/preview.metal").read_text(encoding="utf-8")
+        fragment = shader[shader.index("fragment float4 previewFragment"):]
+        for token in [
+            "value ^= uniforms.seed", "0x9e3779b9u", "0x85ebca6bu",
+            "0x7feb352du", "0x846ca68bu", "graded += noise * uniforms.grainStrength",
+            "float radius = float(uniforms.halationRadius)", "lookAt(sourceUV + dx,",
+            "lookAt(sourceUV - dx,", "lookAt(sourceUV + dy,", "lookAt(sourceUV - dy,",
+            "neighbours - uniforms.halationThreshold", "bright * uniforms.halationStrength",
+            "return float4(clamp(graded, 0.0f, 1.0f), 1.0f)",
+        ]:
+            self.assertIn(token, fragment)
+        self.assertEqual(fragment.count("lookAt(sourceUV,"), 1)
+        for forbidden in ["frameCounter", "frame_counter", "timestamp", "currentTime"]:
+            self.assertNotIn(forbidden, shader)
+
+        renderer = (HERE / "Sources/Preview/MetalPreviewRenderer.swift").read_text(encoding="utf-8")
+        for token in [
+            "func update(quality: PreviewQuality)", "private var drawableScale: Double",
+            "view.bounds", "view.contentScaleFactor", "withExtendedLifetime(retainedFrame)",
+            "withExtendedLifetime(retainedAsset)",
+        ]:
+            self.assertIn(token, renderer)
+        flush = renderer[renderer.index("func flushTextureCache()"):]
+        flush = flush[:flush.index("init(device:")]
+        self.assertIn("previewQueue.async", flush)
+        self.assertNotIn("latest = nil", flush)
+
+        renderer_tests = (HERE / "Tests/MetalPreviewRendererTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testFixedSeedEffectsRenderIdenticallyTwice", "testSeedChangesGrainButNotBaseLUTOrHalation",
+            "testQualityUpdatesOnlyMetalDrawableScale", "flushTextureCacheForTesting",
+            "encodeWaitForEvent",
+        ]:
+            self.assertIn(token, renderer_tests)
+        recipe_tests = (HERE / "Tests/RecipeAndSettingsTests.swift").read_text(encoding="utf-8")
+        self.assertIn("testQualityChangesOnlyPreviewUniformsAndFullWireIsUnaffected", recipe_tests)
+        self.assertIn("XCTAssertEqual(before, after)", recipe_tests)
+
+        recipe = (HERE / "Sources/Recipe/Daylight250D.swift").read_text(encoding="utf-8")
+        engine = (HERE / "Sources/Engine/EngineClient.swift").read_text(encoding="utf-8")
+        camera = (HERE / "Sources/UI/CameraViewModel.swift").read_text(encoding="utf-8")
+        self.assertIn('wire["grain_seed"] = grainSeed', recipe)
+        self.assertIn('spk_render(session, "full"', engine)
+        self.assertNotIn("previewSeed", recipe + engine + camera)
+        self.assertNotIn("drawableScale", recipe + engine + camera)
 
 
 if __name__ == "__main__":
