@@ -1,0 +1,132 @@
+import AVFoundation
+import SwiftUI
+
+@MainActor
+struct CameraScreen: View {
+    let model: CameraViewModel
+    let session: AVCaptureSession
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 0) {
+                HStack {
+                    Text(Daylight250D.displayName).font(.headline)
+                    Spacer()
+                    Text("12 MP · P3 HEIC").font(.caption)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal)
+                .frame(minHeight: 44)
+
+                NativeCameraPreview(session: session)
+                    .clipShape(Rectangle())
+                    .accessibilityLabel("原生相机取景")
+                    .frame(maxWidth: .infinity, minHeight: 120, maxHeight: .infinity)
+
+                Text("原生取景，不代表胶片成片")
+                    .font(.footnote)
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(.black)
+
+                ScrollView {
+                    VStack(spacing: 8) {
+                        HStack {
+                            Text("胶片曝光")
+                            Slider(value: Binding(
+                                get: { model.settings.settings.exposureCompensationEV },
+                                set: { model.settings.update(exposureCompensationEV: $0) }),
+                                in: -2...2, step: 0.5)
+                            .frame(minHeight: 44)
+                            .accessibilityLabel("胶片曝光补偿")
+                            Text("\(model.settings.settings.exposureCompensationEV, specifier: "%+.1f") EV")
+                                .frame(minWidth: 64)
+                        }
+                        .frame(minHeight: 44)
+
+                        HStack {
+                            Toggle("颗粒", isOn: Binding(
+                                get: { model.settings.settings.grainEnabled },
+                                set: { model.settings.update(grainEnabled: $0) }))
+                            .frame(minHeight: 44)
+                            Toggle("光晕", isOn: Binding(
+                                get: { model.settings.settings.halationEnabled },
+                                set: { model.settings.update(halationEnabled: $0) }))
+                            .frame(minHeight: 44)
+                        }
+                        .foregroundStyle(.white)
+
+                        statusAndActions
+
+                        Button {
+                            Task {
+                                do {
+                                    try await model.shutter(orientation: currentOrientation())
+                                } catch {
+                                    if model.banner == nil { model.banner = String(describing: error) }
+                                }
+                            }
+                        } label: {
+                            Circle().stroke(.white, lineWidth: 4).frame(width: 68, height: 68)
+                                .overlay(Circle().fill(.white).frame(width: 56, height: 56))
+                        }
+                        .frame(width: 76, height: 76)
+                        .disabled(!model.ready || model.capturing)
+                        .accessibilityLabel("拍摄并精算")
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+                }
+                .background(.black)
+                .foregroundStyle(.white)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusAndActions: some View {
+        VStack {
+            if model.capturing || model.coordinator.jobs.contains(where: { $0.state == .running || $0.state == .saving }) {
+                Label("正在精算，可继续取景", systemImage: "hourglass")
+            } else if let event = model.coordinator.lastEvent {
+                Label(event, systemImage: event == "已存入相册" ? "checkmark.circle" : "exclamationmark.triangle")
+            }
+            if let banner = model.banner { Text(banner).multilineTextAlignment(.center) }
+            ForEach(model.coordinator.jobs) { job in
+                if job.state == .failed || job.state == .needsRetry || job.state == .waitingMemory {
+                    HStack {
+                        Text(job.failureMessage ?? "照片尚未保存").lineLimit(2)
+                        Button("重试") { retry(job.id) }
+                            .frame(minWidth: 64, minHeight: 44)
+                        Button("移除") { discard(job.id) }
+                            .frame(minWidth: 64, minHeight: 44)
+                    }
+                }
+            }
+            if model.showSettings {
+                Button("打开系统设置") { UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) }
+                    .frame(minHeight: 44)
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.white)
+    }
+
+    private func retry(_ id: UUID) {
+        do { try model.coordinator.retry(id) } catch { model.banner = String(describing: error) }
+    }
+
+    private func discard(_ id: UUID) {
+        do { try model.coordinator.discard(id) } catch { model.banner = String(describing: error) }
+    }
+
+    private func currentOrientation() -> AVCaptureVideoOrientation {
+        switch UIDevice.current.orientation {
+        case .landscapeLeft: return .landscapeRight
+        case .landscapeRight: return .landscapeLeft
+        case .portraitUpsideDown: return .portraitUpsideDown
+        default: return .portrait
+        }
+    }
+}
