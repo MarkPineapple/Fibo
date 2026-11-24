@@ -460,11 +460,21 @@ class SourceContractTests(unittest.TestCase):
             "private var generation: UInt64", "commandGeneration == generation",
             "commands.status == .error", "commands.error != nil",
             "handleCommandFailure", "lastRejection == reason",
+            "private struct RejectionDelivery", "private var rejectionToken: UInt64",
+            "rejectionToken == delivery.token",
         ]:
             self.assertIn(token, renderer)
         consume = renderer[renderer.index("func consume(_ frame:"):]
         consume = consume[:consume.index("func rejectPreviewFrame")]
         self.assertNotIn("lastRejection = nil", consume)
+        self.assertIn("rejectionToken += 1", consume)
+        activate_for_delivery = renderer[renderer.index("func activate(_ asset:"):]
+        activate_for_delivery = activate_for_delivery[:activate_for_delivery.index("func update(uniforms:")]
+        self.assertIn("rejectionToken += 1", activate_for_delivery)
+        notify = renderer[renderer.index("private func notifyRejection"):]
+        notify = notify[:notify.index("func mtkView")]
+        self.assertLess(notify.index("rejectionToken == delivery.token"), notify.index("lock.unlock()"))
+        self.assertLess(notify.index("lock.unlock()"), notify.index("delivery.handler("))
         activate = renderer[renderer.index("func activate(_ asset:"):]
         activate = activate[:activate.index("func update(uniforms:")]
         self.assertNotIn("defaultUniforms", activate)
@@ -474,11 +484,17 @@ class SourceContractTests(unittest.TestCase):
             "grainStrength", "halationStrength", "halationThreshold", "seed", "halationRadius",
         ]:
             self.assertIn(f"uniforms.{field} = asset.", snapshot)
+        self.assertIn("final class PreviewAssetFixture", asset_tests)
+        self.assertNotIn("private final class PreviewAssetFixture", asset_tests)
+        self.assertNotIn("private class PreviewAssetFixture", asset_tests)
         self.assertIn("init(lutValues: [Float]? = nil)", asset_tests)
         for token in [
             "testActivatingNewAssetReplacesAllAssetUniformsAndPreservesUserControls",
             "testStaleCommandFailureCannotClearNewFrameOrAsset",
             "testRejectionIsDeduplicatedAndHandlerCanReenterRenderer",
+            "testQueuedRejectionIsInvalidatedByActivationBeforeMainDelivery",
+            "testQueuedRejectionIsInvalidatedByNewFrameBeforeMainDelivery",
+            "testQueuedRejectionIsSupersededByNewRejectionBeforeMainDelivery",
             "makeCornerLUTValues", "makeSharedEvent", "encodeWaitForEvent",
             "XCTAssertNotEqual(oldCommand.commandBuffer.status, .completed)",
             "flushTextureCacheForTesting", "event.signaledValue = 1",

@@ -63,6 +63,12 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         let generation: UInt64
     }
 
+    private struct RejectionDelivery {
+        let token: UInt64
+        let reason: String
+        let handler: @Sendable (String) -> Void
+    }
+
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
@@ -75,6 +81,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private weak var view: MTKView?
     private var generation: UInt64 = 0
     private var lastRejection: String?
+    private var rejectionToken: UInt64 = 0
     private var rejectionStorage: (@Sendable (String) -> Void)?
 
     var rejectionHandler: (@Sendable (String) -> Void)? {
@@ -149,6 +156,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         lock.lock()
         self.asset = asset
         generation += 1
+        rejectionToken += 1
         lastRejection = nil
         lock.unlock()
         requestDraw()
@@ -168,6 +176,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
             lock.lock()
             latest = incoming
             generation += 1
+            rejectionToken += 1
             lock.unlock()
             requestDraw()
         } catch {
@@ -179,9 +188,9 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         lock.lock()
         generation += 1
         latest = nil
-        let handler = rejectionHandlerLocked(reason: reason)
+        let delivery = rejectionDeliveryLocked(reason: reason)
         lock.unlock()
-        notifyRejection(handler, reason: reason)
+        notifyRejection(delivery)
     }
 
     private func handleCommandFailure(reason: String, commandGeneration: UInt64) {
@@ -191,26 +200,29 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
             return
         }
         latest = nil
-        let handler = rejectionHandlerLocked(reason: reason)
+        let delivery = rejectionDeliveryLocked(reason: reason)
         lock.unlock()
-        notifyRejection(handler, reason: reason)
+        notifyRejection(delivery)
     }
 
-    private func rejectionHandlerLocked(
-        reason: String
-    ) -> (@Sendable (String) -> Void)? {
+    private func rejectionDeliveryLocked(reason: String) -> RejectionDelivery? {
         if lastRejection == reason { return nil }
         lastRejection = reason
-        return rejectionStorage
+        rejectionToken += 1
+        guard let handler = rejectionStorage else { return nil }
+        return RejectionDelivery(token: rejectionToken, reason: reason, handler: handler)
     }
 
-    private func notifyRejection(
-        _ handler: (@Sendable (String) -> Void)?,
-        reason: String
-    ) {
-        guard let handler else { return }
+    private func notifyRejection(_ delivery: RejectionDelivery?) {
+        guard let delivery else { return }
         DispatchQueue.main.async {
-            handler(reason)
+            self.lock.lock()
+            guard self.rejectionToken == delivery.token else {
+                self.lock.unlock()
+                return
+            }
+            self.lock.unlock()
+            delivery.handler(delivery.reason)
         }
     }
 

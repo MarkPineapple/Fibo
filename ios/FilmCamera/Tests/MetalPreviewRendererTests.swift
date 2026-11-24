@@ -278,6 +278,83 @@ final class MetalPreviewRendererTests: XCTestCase {
         wait(for: [unexpected], timeout: 0.2)
     }
 
+    @MainActor
+    func testQueuedRejectionIsInvalidatedByActivationBeforeMainDelivery() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let oldAsset = try makeIdentityAsset(device: device, size: 2)
+        let newAsset = try makeAsset(device: device, size: 2, colors: cornerColors)
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(1, 0, 0) }
+        renderer.activate(oldAsset)
+        renderer.consume(frame)
+        let failedGeneration = renderer.currentGenerationForTesting()
+        let unexpected = expectation(description: "stale rejection after activation")
+        unexpected.isInverted = true
+        renderer.rejectionHandler = { _ in unexpected.fulfill() }
+
+        renderer.simulateCommandFailureForTesting(
+            reason: "queued before activation", generation: failedGeneration
+        )
+        renderer.activate(newAsset)
+        let drained = expectation(description: "activation main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [unexpected, drained], timeout: 0.2)
+        XCTAssertTrue(renderer.activeAssetForTesting() === newAsset)
+    }
+
+    @MainActor
+    func testQueuedRejectionIsInvalidatedByNewFrameBeforeMainDelivery() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        let oldFrame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(1, 0, 0) }
+        let newFrame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0, 1, 0) }
+        renderer.activate(asset)
+        renderer.consume(oldFrame)
+        let failedGeneration = renderer.currentGenerationForTesting()
+        let unexpected = expectation(description: "stale rejection after new frame")
+        unexpected.isInverted = true
+        renderer.rejectionHandler = { _ in unexpected.fulfill() }
+
+        renderer.simulateCommandFailureForTesting(
+            reason: "queued before new frame", generation: failedGeneration
+        )
+        renderer.consume(newFrame)
+        let drained = expectation(description: "new frame main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [unexpected, drained], timeout: 0.2)
+        XCTAssertTrue(renderer.hasLatestFrameForTesting())
+    }
+
+    @MainActor
+    func testQueuedRejectionIsSupersededByNewRejectionBeforeMainDelivery() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0.2, 0.4, 0.6) }
+        renderer.activate(asset)
+        renderer.consume(frame)
+        let failedGeneration = renderer.currentGenerationForTesting()
+        let old = expectation(description: "superseded rejection")
+        old.isInverted = true
+        let current = expectation(description: "current rejection")
+        renderer.rejectionHandler = { reason in
+            if reason == "old queued rejection" {
+                old.fulfill()
+            } else if reason == "current rejection" {
+                current.fulfill()
+            }
+        }
+
+        renderer.simulateCommandFailureForTesting(
+            reason: "old queued rejection", generation: failedGeneration
+        )
+        renderer.rejectPreviewFrame(reason: "current rejection")
+        let drained = expectation(description: "replacement rejection main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [old, current, drained], timeout: 0.2)
+    }
+
     func testRejectionIsDeduplicatedAndHandlerCanReenterRenderer() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try MetalPreviewRenderer(device: device)
