@@ -6,7 +6,7 @@ struct CameraScreen: View {
     let model: CameraViewModel
     let session: AVCaptureSession
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var interfaceOrientation: UIInterfaceOrientation = .unknown
+    @State private var previewOrientation = CameraPreviewOrientationSource()
 
     var body: some View {
         ZStack {
@@ -21,11 +21,7 @@ struct CameraScreen: View {
                 .padding(.horizontal)
                 .frame(minHeight: 44)
 
-                NativeCameraPreview(session: session, onInterfaceOrientationChange: { orientation in
-                    DispatchQueue.main.async {
-                        if interfaceOrientation != orientation { interfaceOrientation = orientation }
-                    }
-                })
+                NativeCameraPreview(session: session, orientationSource: previewOrientation)
                     .clipShape(Rectangle())
                     .accessibilityLabel("原生相机取景")
                     .frame(maxWidth: .infinity, minHeight: 120, maxHeight: .infinity)
@@ -162,7 +158,8 @@ struct CameraScreen: View {
     }
 
     private func currentOrientation() throws -> AVCaptureVideoOrientation {
-        guard let orientation = CaptureOrientation.videoOrientation(for: interfaceOrientation) else {
+        guard let interfaceOrientation = previewOrientation.currentInterfaceOrientation,
+              let orientation = CaptureOrientation.videoOrientation(for: interfaceOrientation) else {
             throw CaptureError.failed("无法确认拍摄方向，请保持设备方向稳定后重试")
         }
         return orientation

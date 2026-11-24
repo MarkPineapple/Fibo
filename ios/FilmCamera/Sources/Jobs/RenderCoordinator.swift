@@ -98,6 +98,18 @@ final class RenderCoordinator {
         return false
     }
 
+    private static func machineIdentifier() -> String {
+        var systemInfo = utsname()
+        guard uname(&systemInfo) == 0 else { return "unknown" }
+        let machineCapacity = MemoryLayout.size(ofValue: systemInfo.machine)
+        return withUnsafePointer(to: &systemInfo.machine) { pointer in
+            pointer.withMemoryRebound(to: CChar.self, capacity: machineCapacity) { machine in
+                guard let identifier = String(validatingCString: machine), !identifier.isEmpty else { return "unknown" }
+                return identifier
+            }
+        }
+    }
+
     @discardableResult
     private func persistAfterMutation(_ index: Int) -> Error? {
         do {
@@ -160,9 +172,11 @@ final class RenderCoordinator {
                     self.lastEvent = "已存入相册；临时文件清理失败，将在下次启动重试：\(error)"
                 }
                 self.jobs.remove(at: completedCurrent)
-                os_log("capture=%{public}@ width=%{public}d height=%{public}d model=%{public}@ system=%{public}@ elapsed_ms=%{public}.3f peak=%{public}llu engine=%{public}llu",
-                       log: .default, type: .info, job.id.uuidString, job.source.width, job.source.height,
-                       UIDevice.current.model, UIDevice.current.systemVersion,
+                let outputWidth = result.outputMetrics.map { String($0.width) } ?? "unknown"
+                let outputHeight = result.outputMetrics.map { String($0.height) } ?? "unknown"
+                os_log("capture=%{public}@ width=%{public}@ height=%{public}@ model=%{public}@ system=%{public}@ elapsed_ms=%{public}.3f peak=%{public}llu engine=%{public}llu",
+                       log: .default, type: .info, job.id.uuidString, outputWidth, outputHeight,
+                       Self.machineIdentifier(), UIDevice.current.systemVersion,
                        result.metrics.engineMilliseconds, result.metrics.peakFootprint, result.metrics.engineHeldBytes)
             } catch {
                 guard let current = self.jobs.firstIndex(where: {

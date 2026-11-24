@@ -6,7 +6,8 @@ import UniformTypeIdentifiers
 enum HEICWriter {
     static let quality = 0.90
 
-    static func write(_ image: CGImage, source: URL, to url: URL) throws {
+    @discardableResult
+    static func write(_ image: CGImage, source: URL, to url: URL) throws -> OutputMetrics {
         guard image.bitsPerComponent == 8, image.bitsPerPixel == 32,
               image.bytesPerRow == image.width * 4,
               image.alphaInfo == .noneSkipLast,
@@ -31,12 +32,13 @@ enum HEICWriter {
         properties[kCGImagePropertyTIFFDictionary] = tiff
         CGImageDestinationAddImage(destination, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw CaptureError.failed("HEIC encoding failed") }
-        try readBack(partial, expected: image)
+        let outputMetrics = try readBack(partial, expected: image)
         if FileManager.default.fileExists(atPath: url.path) {
             _ = try FileManager.default.replaceItemAt(url, withItemAt: partial)
         } else {
             try FileManager.default.moveItem(at: partial, to: url)
         }
+        return outputMetrics
     }
 
     private static func metadata(from source: URL) throws -> [CFString: Any] {
@@ -74,14 +76,15 @@ enum HEICWriter {
         return out
     }
 
-    private static func readBack(_ url: URL, expected image: CGImage) throws {
+    private static func readBack(_ url: URL, expected image: CGImage) throws -> OutputMetrics {
         guard let file = CGImageSourceCreateWithURL(url as CFURL, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(file, 0, nil) as? [CFString: Any],
               let kind = CGImageSourceGetType(file).flatMap({ UTType($0 as String) }),
               kind.conforms(to: .heic) || kind.conforms(to: .heif),
               ((properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1) == 1,
-              (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue == image.width,
-              (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue == image.height,
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width == image.width, height == image.height,
               (properties[kCGImagePropertyDepth] as? NSNumber)?.intValue == 8,
               let decoded = CGImageSourceCreateImageAtIndex(file, 0, nil),
               let space = decoded.colorSpace,
@@ -89,5 +92,6 @@ enum HEICWriter {
               CFEqual(space, CGColorSpace(name: CGColorSpace.displayP3)) else {
             throw CaptureError.failed("HEIC read-back does not match orientation, dimensions, depth, alpha, container or Display P3")
         }
+        return OutputMetrics(width: width, height: height)
     }
 }

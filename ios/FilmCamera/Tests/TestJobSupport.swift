@@ -203,7 +203,8 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         return ProcessedCapture(assetLocalIdentifier: asset,
                                 fileURL: source.url.deletingLastPathComponent().appendingPathComponent("final.heic"),
                                 metrics: RenderMetrics(rowStridePixels: source.width, engineMilliseconds: 1,
-                                                       peakFootprint: 1, engineHeldBytes: 1))
+                                                       peakFootprint: 1, engineHeldBytes: 1),
+                                outputMetrics: nil)
     }
 
     func cancel() {

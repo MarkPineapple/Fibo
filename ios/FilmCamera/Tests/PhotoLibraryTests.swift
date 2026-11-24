@@ -127,6 +127,7 @@ final class CaptureProcessorTests: XCTestCase {
         XCTAssertEqual(result.fileURL, sourceURL.deletingLastPathComponent().appendingPathComponent("final.heic"))
         XCTAssertEqual(result.assetLocalIdentifier, "asset-processor")
         XCTAssertEqual(result.metrics, metrics)
+        XCTAssertEqual(result.outputMetrics, OutputMetrics(width: 4032, height: 3024))
     }
 
     func testProcessorPropagatesSourceMetadataFailureWithoutPhotosSave() async throws {

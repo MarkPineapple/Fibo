@@ -1,9 +1,15 @@
 import Foundation
 
+struct OutputMetrics: Equatable {
+    let width: Int
+    let height: Int
+}
+
 struct ProcessedCapture {
     let assetLocalIdentifier: String
     let fileURL: URL
     let metrics: RenderMetrics
+    let outputMetrics: OutputMetrics?
 }
 
 protocol CaptureProcessing: AnyObject {
@@ -26,9 +32,10 @@ final class CaptureProcessor: CaptureProcessing {
     func process(_ source: CapturedSource, operation: UUID) async throws -> ProcessedCapture {
         let rendered = try await renderer.render(source, operation: operation)
         let output = source.url.deletingLastPathComponent().appendingPathComponent("final.heic")
-        try HEICWriter.write(rendered.image, source: source.url, to: output)
+        let outputMetrics = try HEICWriter.write(rendered.image, source: source.url, to: output)
         let identifier = try await photos.saveHEIC(at: output)
-        return ProcessedCapture(assetLocalIdentifier: identifier, fileURL: output, metrics: rendered.metrics)
+        return ProcessedCapture(assetLocalIdentifier: identifier, fileURL: output,
+                                metrics: rendered.metrics, outputMetrics: outputMetrics)
     }
 
     func cancel() { renderer.cancel() }

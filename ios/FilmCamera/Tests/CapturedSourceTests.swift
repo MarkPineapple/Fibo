@@ -13,6 +13,38 @@ final class CapturedSourceTests: XCTestCase {
         XCTAssertNil(CaptureOrientation.videoOrientation(for: .unknown))
     }
 
+    @MainActor
+    func testLandscape180MappingDoesNotRequireBoundsChange() {
+        let boundsBefore = CGRect(x: 0, y: 0, width: 844, height: 390)
+        let boundsAfter = boundsBefore
+        var sceneOrientation: UIInterfaceOrientation? = .landscapeLeft
+        let source = CameraPreviewOrientationSource(reader: { sceneOrientation })
+
+        let left = source.currentInterfaceOrientation.flatMap { CaptureOrientation.videoOrientation(for: $0) }
+        sceneOrientation = .landscapeRight
+        let right = source.currentInterfaceOrientation.flatMap { CaptureOrientation.videoOrientation(for: $0) }
+
+        XCTAssertEqual(boundsBefore, boundsAfter)
+        XCTAssertEqual(left, .landscapeLeft)
+        XCTAssertEqual(right, .landscapeRight)
+    }
+
+    @MainActor
+    func testShutterReadsLatestPreviewSceneOrientationOnEveryTap() {
+        var sceneOrientation: UIInterfaceOrientation? = .portrait
+        let source = CameraPreviewOrientationSource(reader: { sceneOrientation })
+
+        let firstTap = source.currentInterfaceOrientation.flatMap { CaptureOrientation.videoOrientation(for: $0) }
+        sceneOrientation = .landscapeRight
+        let secondTap = source.currentInterfaceOrientation.flatMap { CaptureOrientation.videoOrientation(for: $0) }
+        sceneOrientation = .unknown
+        let unknownTap = source.currentInterfaceOrientation.flatMap { CaptureOrientation.videoOrientation(for: $0) }
+
+        XCTAssertEqual(firstTap, .portrait)
+        XCTAssertEqual(secondTap, .landscapeRight)
+        XCTAssertNil(unknownTap)
+    }
+
     func testInboxPersistsImmutableCaptureSnapshot() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -21,7 +21,8 @@ final class HEICWriterTests: XCTestCase {
         let sourceTIFF = try XCTUnwrap(sourceProperties[kCGImagePropertyTIFFDictionary] as? [CFString: Any])
         XCTAssertEqual((sourceTIFF[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue, 6)
 
-        try HEICWriter.write(image, source: source, to: output)
+        let outputMetrics = try HEICWriter.write(image, source: source, to: output)
+        XCTAssertEqual(outputMetrics, OutputMetrics(width: 4032, height: 3024))
 
         let file = try XCTUnwrap(CGImageSourceCreateWithURL(output as CFURL, nil))
         let container = try XCTUnwrap(CGImageSourceGetType(file).flatMap { UTType($0 as String) })
