@@ -153,6 +153,26 @@ class SourceContractTests(unittest.TestCase):
             self.assertNotIn(forbidden, sources)
         self.assertNotIn("SpektraLab", (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8"))
 
+    def test_preview_baker_uses_shipping_full_render_and_verifies_before_write(self):
+        path = HERE / "tools/bake_preview_lut.py"
+        self.assertTrue(path.is_file(), f"missing preview baker: {path}")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("from spk_ctypes import Engine", text)
+        self.assertRegex(text, r"engine\.open\(atlas,\s*bake_delta\(recipe\)\)")
+        self.assertIn('session.render("full")', text)
+        self.assertIn("def verify_pointwise(", text)
+        self.assertIn("np.testing.assert_array_equal", text)
+        self.assertIn("os.replace", text)
+        bake_start = text.index("def bake_and_write(")
+        bake_body = text[bake_start:]
+        self.assertLess(bake_body.index("verify_pointwise("),
+                        bake_body.index("write_assets("))
+        for forbidden in [
+            "spk_preview_stock_lut", "spk_print_table", "spk_print_lut_table",
+            'session.render("live")', 'session.render("preview")',
+        ]:
+            self.assertNotIn(forbidden, text)
+
 
 if __name__ == "__main__":
     unittest.main()
