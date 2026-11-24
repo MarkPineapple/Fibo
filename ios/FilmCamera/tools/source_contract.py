@@ -325,11 +325,14 @@ class SourceContractTests(unittest.TestCase):
 
     def test_preview_uniform_layout_matches_swift_and_effects_start_disabled(self):
         shader_path = HERE / "PreviewShaders/preview.metal"
+        types_path = HERE / "Sources/Preview/PreviewTypes.swift"
         test_path = HERE / "Tests/PreviewShaderTests.swift"
         self.assertTrue(shader_path.is_file(), f"missing preview shader: {shader_path}")
+        self.assertTrue(types_path.is_file(), f"missing preview types: {types_path}")
         self.assertTrue(test_path.is_file(), f"missing shader tests: {test_path}")
         preview = shader_path.read_text(encoding="utf-8")
-        swift = test_path.read_text(encoding="utf-8")
+        swift = types_path.read_text(encoding="utf-8")
+        tests = test_path.read_text(encoding="utf-8")
         metal_match = re.search(r"struct PreviewUniforms\s*\{(.*?)\};", preview, re.S)
         swift_match = re.search(r"struct PreviewUniforms[^{]*\{(.*?)\n\}", swift, re.S)
         self.assertIsNotNone(metal_match)
@@ -345,13 +348,103 @@ class SourceContractTests(unittest.TestCase):
         self.assertEqual([(name, "Float") for name in names[:4]] +
                          [(name, "UInt32") for name in names[4:]], swift_fields)
         self.assertIn("struct PreviewUniforms: Equatable", swift)
-        self.assertIn("flags: 0", swift)
-        self.assertIn("XCTAssertEqual(uniforms.flags, 0)", swift)
+        self.assertNotIn("struct PreviewUniforms", tests)
+        self.assertIn("flags: 0", tests)
+        self.assertIn("XCTAssertEqual(uniforms.flags, 0)", tests)
         for index, name in enumerate(names):
             self.assertIn(
                 f"MemoryLayout<PreviewUniforms>.offset(of: \\.{name}), {index * 4}",
-                swift,
+                tests,
             )
+
+    def test_preview_asset_renderer_view_and_integration_contract(self):
+        paths = {
+            name: HERE / name for name in [
+                "Sources/Preview/PreviewTypes.swift",
+                "Sources/Preview/PreviewAsset.swift",
+                "Sources/Preview/MetalPreviewRenderer.swift",
+                "Sources/Preview/MetalCameraPreview.swift",
+                "Tests/PreviewAssetTests.swift",
+                "Tests/MetalPreviewRendererTests.swift",
+            ]
+        }
+        for path in paths.values():
+            self.assertTrue(path.is_file(), f"missing Task 5 file: {path}")
+        types = paths["Sources/Preview/PreviewTypes.swift"].read_text(encoding="utf-8")
+        asset = paths["Sources/Preview/PreviewAsset.swift"].read_text(encoding="utf-8")
+        renderer = paths["Sources/Preview/MetalPreviewRenderer.swift"].read_text(encoding="utf-8")
+        view = paths["Sources/Preview/MetalCameraPreview.swift"].read_text(encoding="utf-8")
+        asset_tests = paths["Tests/PreviewAssetTests.swift"].read_text(encoding="utf-8")
+        renderer_tests = paths["Tests/MetalPreviewRendererTests.swift"].read_text(encoding="utf-8")
+
+        for token in [
+            "final class PreviewAsset: @unchecked Sendable", "SHA256.hash(data:",
+            "recipe_sha256", "lut_sha256", "axis_order", "bake_overrides",
+            "expectedLength", "texture3DDescriptor", ".rgba32Float", "blit.copy(",
+            "sourceBytesPerRow", "sourceBytesPerImage", "withExtendedLifetime",
+        ]:
+            self.assertIn(token, asset)
+        self.assertNotIn("identity", asset.lower())
+        for token in [
+            "CVMetalTextureCacheCreate", "CVMetalTextureCacheCreateTextureFromImage",
+            ".r8Unorm", ".rg8Unorm", "final class LatestFrame", "CVMetalTexture",
+            "let pixelBuffer: CVPixelBuffer", "NSLock", "currentDrawable",
+            "addCompletedHandler", "withExtendedLifetime(retainedFrame)",
+            "withExtendedLifetime(retainedAsset)", "commands.present(drawable)",
+            "commands.commit()", "#if DEBUG", "renderOffscreenForTesting",
+        ]:
+            self.assertIn(token, renderer)
+        self.assertNotIn("waitUntilCompleted", renderer)
+        self.assertNotIn("getBytes", renderer)
+        draw_start = renderer.index("func draw(in view: MTKView)")
+        draw_end = renderer.index("\n    }", draw_start)
+        self.assertNotIn("renderOffscreenForTesting", renderer[draw_start:draw_end])
+        for token in [
+            "struct PreviewUniforms: Equatable", "enum PreviewGeometry",
+            "sourceSize: CGSize", "outputSize: CGSize", ".portraitUpsideDown",
+            ".landscapeLeft", ".landscapeRight",
+        ]:
+            self.assertIn(token, types)
+        for token in [
+            "view.colorPixelFormat = .bgra8Unorm", "CGColorSpace.displayP3",
+            "view.framebufferOnly = true", "view.isPaused = true",
+            "view.enableSetNeedsDisplay = true", "view.isOpaque = true",
+            "orientationSource.attach(to: view)",
+        ]:
+            self.assertIn(token, view)
+
+        for folder in ["Sources/Engine", "Sources/Output"]:
+            text = "\n".join(path.read_text(encoding="utf-8")
+                             for path in (HERE / folder).rglob("*.swift"))
+            self.assertNotIn("CVMetalTextureCache", text)
+        production = "\n".join(path.read_text(encoding="utf-8")
+                               for path in (HERE / "Sources").rglob("*.swift"))
+        self.assertNotIn("makeIdentityAsset", production)
+        self.assertNotIn("cornerColors", production)
+
+        native = (HERE / "Sources/Camera/NativeCameraPreview.swift").read_text(encoding="utf-8")
+        self.assertIn("private weak var previewView: UIView?", native)
+        self.assertIn("func attach(to previewView: UIView)", native)
+        engine = (HERE / "Sources/Engine/EngineClient.swift").read_text(encoding="utf-8")
+        self.assertIn("var metalDevice: MTLDevice { device }", engine)
+        self.assertIn("try self.renderOnQueue(source, operation: operation)", engine)
+
+        for token in [
+            "testEveryManifestFieldAxisColorSpaceAndBakeOverrideIsStrict",
+            "testMissingFormalResourcesThrowInsteadOfIdentityFallback",
+            "testRecipeRawBytesAndManifestRecipeSHAAreBothRejectedWhenChanged",
+        ]:
+            self.assertIn(token, asset_tests)
+        for token in [
+            "testEightLUTCornersPreserveRAxisFastestLayout",
+            "testIntermediateLUTPointMatchesCPUTrilinearWithinTwoBytes",
+            "testReal33CubeRGBA32FloatUsesLinearSampling",
+            "testSameFrameAndUniformsRenderIdenticallyTwice",
+            "testFourColourSourceOrientationsHaveNoFlipOrDoubleRotation",
+            "testOldCommandRetainsFrameAndAssetAcrossActivationAndModelRelease",
+            "waitUntilCompleted", "getBytes", "orientationSource.attach(to: genericView)",
+        ]:
+            self.assertIn(token, renderer_tests)
 
 
 if __name__ == "__main__":

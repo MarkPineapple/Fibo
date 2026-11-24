@@ -4,14 +4,14 @@ import UIKit
 
 @MainActor
 final class CameraPreviewOrientationSource {
-    private weak var previewView: NativeCameraPreview.PreviewView?
+    private weak var previewView: UIView?
     private let reader: (() -> UIInterfaceOrientation?)?
 
     init(reader: (() -> UIInterfaceOrientation?)? = nil) {
         self.reader = reader
     }
 
-    func attach(to previewView: NativeCameraPreview.PreviewView) {
+    func attach(to previewView: UIView) {
         self.previewView = previewView
     }
 

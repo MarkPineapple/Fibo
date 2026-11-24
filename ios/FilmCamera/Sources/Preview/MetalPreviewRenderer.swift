@@ -1,0 +1,381 @@
+import CoreVideo
+import Foundation
+import Metal
+import MetalKit
+
+enum PreviewRendererError: Error, CustomStringConvertible {
+    case missingLibrary
+    case missingEntryPoint
+    case metalFailure(String)
+
+    var description: String {
+        switch self {
+        case .missingLibrary:
+            return "缺少正式 preview.metallib"
+        case .missingEntryPoint:
+            return "preview.metallib 缺少 previewVertex／previewFragment"
+        case .metalFailure(let reason):
+            return "Metal 预览失败：\(reason)"
+        }
+    }
+}
+
+final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelegate, @unchecked Sendable {
+    private final class LatestFrame {
+        let pixelBuffer: CVPixelBuffer
+        let yReference: CVMetalTexture
+        let chromaReference: CVMetalTexture
+        let yTexture: MTLTexture
+        let chromaTexture: MTLTexture
+        let format: PreviewInputFormat
+        let sourceSize: CGSize
+
+        init(
+            pixelBuffer: CVPixelBuffer,
+            yReference: CVMetalTexture,
+            chromaReference: CVMetalTexture,
+            yTexture: MTLTexture,
+            chromaTexture: MTLTexture,
+            format: PreviewInputFormat
+        ) {
+            self.pixelBuffer = pixelBuffer
+            self.yReference = yReference
+            self.chromaReference = chromaReference
+            self.yTexture = yTexture
+            self.chromaTexture = chromaTexture
+            self.format = format
+            sourceSize = CGSize(
+                width: CVPixelBufferGetWidth(pixelBuffer),
+                height: CVPixelBufferGetHeight(pixelBuffer)
+            )
+        }
+    }
+
+    private struct PlaneTexture {
+        let reference: CVMetalTexture
+        let texture: MTLTexture
+    }
+
+    private struct RenderState {
+        let frame: LatestFrame
+        let asset: PreviewAsset
+        let uniforms: PreviewUniforms
+    }
+
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let pipelineState: MTLRenderPipelineState
+    private let textureCache: CVMetalTextureCache
+    private let lock = NSLock()
+    private var latest: LatestFrame?
+    private var asset: PreviewAsset?
+    private var uniforms: PreviewUniforms?
+    private weak var view: MTKView?
+    private var lastRejection: String?
+    var rejectionHandler: (@Sendable (String) -> Void)?
+
+    init(device: MTLDevice, bundle: Bundle = .main) throws {
+        guard let commandQueue = device.makeCommandQueue() else {
+            throw PreviewRendererError.metalFailure("无法创建预览 command queue")
+        }
+        guard let libraryURL = bundle.url(forResource: "preview", withExtension: "metallib") else {
+            throw PreviewRendererError.missingLibrary
+        }
+        let library = try device.makeLibrary(URL: libraryURL)
+        guard let vertexFunction = library.makeFunction(name: "previewVertex"),
+              let fragmentFunction = library.makeFunction(name: "previewFragment") else {
+            throw PreviewRendererError.missingEntryPoint
+        }
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = vertexFunction
+        descriptor.fragmentFunction = fragmentFunction
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        let pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
+        var cache: CVMetalTextureCache?
+        let cacheStatus = CVMetalTextureCacheCreate(
+            kCFAllocatorDefault,
+            nil,
+            device,
+            nil,
+            &cache
+        )
+        guard cacheStatus == kCVReturnSuccess, let cache else {
+            throw PreviewRendererError.metalFailure("CVMetalTextureCacheCreate 返回 \(cacheStatus)")
+        }
+
+        self.device = device
+        self.commandQueue = commandQueue
+        self.pipelineState = pipelineState
+        textureCache = cache
+        super.init()
+    }
+
+    func attach(to view: MTKView) {
+        if let previewView = view as? MetalCameraPreviewView {
+            previewView.configure(device: device)
+        } else {
+            view.device = device
+        }
+        view.delegate = self
+        lock.lock()
+        self.view = view
+        lock.unlock()
+    }
+
+    func activate(_ asset: PreviewAsset) {
+        lock.lock()
+        self.asset = asset
+        if uniforms == nil { uniforms = Self.defaultUniforms(asset: asset) }
+        lastRejection = nil
+        lock.unlock()
+        requestDraw()
+    }
+
+    func update(uniforms: PreviewUniforms) {
+        lock.lock()
+        self.uniforms = uniforms
+        lock.unlock()
+        requestDraw()
+    }
+
+    func consume(_ frame: PreviewFrame) {
+        do {
+            let incoming = try makeLatestFrame(frame)
+            lock.lock()
+            latest = incoming
+            lastRejection = nil
+            lock.unlock()
+            requestDraw()
+        } catch {
+            rejectPreviewFrame(reason: String(describing: error))
+        }
+    }
+
+    func rejectPreviewFrame(reason: String) {
+        lock.lock()
+        latest = nil
+        lastRejection = reason
+        lock.unlock()
+        rejectionHandler?(reason)
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        view.setNeedsDisplay()
+    }
+
+    func draw(in view: MTKView) {
+        guard let state = snapshot(),
+              view.drawableSize.width > 0,
+              view.drawableSize.height > 0,
+              let drawable = view.currentDrawable,
+              let renderPass = view.currentRenderPassDescriptor else { return }
+        let orientation = (view as? MetalCameraPreviewView)?.videoOrientation
+            ?? view.window?.windowScene?.interfaceOrientation
+                .flatMap { CaptureOrientation.videoOrientation(for: $0) }
+            ?? .landscapeRight
+        do {
+            _ = try encode(
+                state: state,
+                renderPass: renderPass,
+                orientation: orientation,
+                outputSize: view.drawableSize,
+                drawable: drawable
+            )
+        } catch {
+            rejectPreviewFrame(reason: String(describing: error))
+        }
+    }
+
+    private func snapshot() -> RenderState? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let latest, let asset else { return nil }
+        var uniforms = uniforms ?? Self.defaultUniforms(asset: asset)
+        uniforms.transferMode = latest.format.transfer.rawValue
+        return RenderState(frame: latest, asset: asset, uniforms: uniforms)
+    }
+
+    private static func defaultUniforms(asset: PreviewAsset) -> PreviewUniforms {
+        PreviewUniforms(
+            exposureEV: 0,
+            grainStrength: asset.grainStrength,
+            halationStrength: asset.halationStrength,
+            halationThreshold: asset.halationThreshold,
+            seed: asset.previewSeed,
+            transferMode: 0,
+            flags: 0,
+            halationRadius: asset.halationRadius
+        )
+    }
+
+    private func requestDraw() {
+        lock.lock()
+        let view = self.view
+        lock.unlock()
+        DispatchQueue.main.async { [weak view] in
+            view?.setNeedsDisplay()
+        }
+    }
+
+    private func makeLatestFrame(_ frame: PreviewFrame) throws -> LatestFrame {
+        let y = try makePlane(
+            frame.pixelBuffer,
+            plane: 0,
+            format: .r8Unorm
+        )
+        let chroma = try makePlane(
+            frame.pixelBuffer,
+            plane: 1,
+            format: .rg8Unorm
+        )
+        return LatestFrame(
+            pixelBuffer: frame.pixelBuffer,
+            yReference: y.reference,
+            chromaReference: chroma.reference,
+            yTexture: y.texture,
+            chromaTexture: chroma.texture,
+            format: frame.format
+        )
+    }
+
+    private func makePlane(
+        _ pixelBuffer: CVPixelBuffer,
+        plane: Int,
+        format: MTLPixelFormat
+    ) throws -> PlaneTexture {
+        var reference: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            textureCache,
+            pixelBuffer,
+            nil,
+            format,
+            CVPixelBufferGetWidthOfPlane(pixelBuffer, plane),
+            CVPixelBufferGetHeightOfPlane(pixelBuffer, plane),
+            plane,
+            &reference
+        )
+        guard status == kCVReturnSuccess, let reference,
+              let texture = CVMetalTextureGetTexture(reference) else {
+            throw PreviewRendererError.metalFailure(
+                "plane \(plane) \(format) 映射失败，CVReturn=\(status)"
+            )
+        }
+        return PlaneTexture(reference: reference, texture: texture)
+    }
+
+    private func encode(
+        state: RenderState,
+        renderPass: MTLRenderPassDescriptor,
+        orientation: AVCaptureVideoOrientation,
+        outputSize: CGSize,
+        drawable: MTLDrawable?
+    ) throws -> MTLCommandBuffer {
+        let vertices = PreviewGeometry.vertices(
+            sourceSize: state.frame.sourceSize,
+            outputSize: outputSize,
+            orientation: orientation
+        )
+        guard vertices.count == 4,
+              let commands = commandQueue.makeCommandBuffer(),
+              let encoder = commands.makeRenderCommandEncoder(descriptor: renderPass) else {
+            throw PreviewRendererError.metalFailure("无法建立预览 render pass")
+        }
+        encoder.setRenderPipelineState(pipelineState)
+        vertices.withUnsafeBytes { bytes in
+            encoder.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: 0)
+        }
+        encoder.setFragmentTexture(state.frame.yTexture, index: 0)
+        encoder.setFragmentTexture(state.frame.chromaTexture, index: 1)
+        encoder.setFragmentTexture(state.asset.lutTexture, index: 2)
+        var uniforms = state.uniforms
+        withUnsafeBytes(of: &uniforms) { bytes in
+            encoder.setFragmentBytes(bytes.baseAddress!, length: bytes.count, index: 0)
+        }
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+
+        let retainedFrame = state.frame
+        let retainedAsset = state.asset
+        commands.addCompletedHandler { _ in
+            withExtendedLifetime(retainedFrame) {}
+            withExtendedLifetime(retainedAsset) {}
+        }
+        if let drawable { commands.present(drawable) }
+        commands.commit()
+        return commands
+    }
+}
+
+#if DEBUG
+final class PreviewOffscreenRender {
+    let commandBuffer: MTLCommandBuffer
+    let texture: MTLTexture
+    let width: Int
+    let height: Int
+    let bytesPerRow: Int
+
+    init(
+        commandBuffer: MTLCommandBuffer,
+        texture: MTLTexture,
+        width: Int,
+        height: Int
+    ) {
+        self.commandBuffer = commandBuffer
+        self.texture = texture
+        self.width = width
+        self.height = height
+        bytesPerRow = width * 4
+    }
+}
+
+extension MetalPreviewRenderer {
+    func renderOffscreenForTesting(
+        frame: PreviewFrame,
+        asset: PreviewAsset,
+        uniforms: PreviewUniforms,
+        orientation: AVCaptureVideoOrientation,
+        outputSize: CGSize
+    ) throws -> PreviewOffscreenRender {
+        let width = Int(outputSize.width.rounded())
+        let height = Int(outputSize.height.rounded())
+        guard width > 0, height > 0 else {
+            throw PreviewRendererError.metalFailure("offscreen 输出尺寸无效")
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.renderTarget]
+        descriptor.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: descriptor) else {
+            throw PreviewRendererError.metalFailure("无法创建 offscreen 输出")
+        }
+        let renderPass = MTLRenderPassDescriptor()
+        renderPass.colorAttachments[0].texture = texture
+        renderPass.colorAttachments[0].loadAction = .clear
+        renderPass.colorAttachments[0].storeAction = .store
+        renderPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+
+        let latest = try makeLatestFrame(frame)
+        var frameUniforms = uniforms
+        frameUniforms.transferMode = latest.format.transfer.rawValue
+        let state = RenderState(frame: latest, asset: asset, uniforms: frameUniforms)
+        let commands = try encode(
+            state: state,
+            renderPass: renderPass,
+            orientation: orientation,
+            outputSize: outputSize,
+            drawable: nil
+        )
+        return PreviewOffscreenRender(
+            commandBuffer: commands,
+            texture: texture,
+            width: width,
+            height: height
+        )
+    }
+}
+#endif

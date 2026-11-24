@@ -1,0 +1,498 @@
+import AVFoundation
+import CoreVideo
+import Metal
+import MetalKit
+import simd
+import XCTest
+@testable import FilmCamera
+
+private enum PreviewRendererTestError: Error {
+    case pixelBuffer, pixelPlane, gpu(String)
+}
+
+final class MetalPreviewRendererTests: XCTestCase {
+    private let cornerColors: [SIMD3<Float>] = [
+        SIMD3(0.10, 0.20, 0.30),
+        SIMD3(0.90, 0.10, 0.20),
+        SIMD3(0.20, 0.80, 0.30),
+        SIMD3(0.70, 0.60, 0.10),
+        SIMD3(0.15, 0.25, 0.85),
+        SIMD3(0.85, 0.30, 0.65),
+        SIMD3(0.25, 0.75, 0.70),
+        SIMD3(0.95, 0.90, 0.85),
+    ]
+
+    func testEightLUTCornersPreserveRAxisFastestLayout() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeAsset(device: device, size: 2, colors: cornerColors)
+        let uniforms = makeUniforms()
+
+        let inputs = [
+            SIMD3<Float>(0, 0, 0), SIMD3(1, 0, 0),
+            SIMD3(0, 1, 0), SIMD3(1, 1, 0),
+            SIMD3(0, 0, 1), SIMD3(1, 0, 1),
+            SIMD3(0, 1, 1), SIMD3(1, 1, 1),
+        ]
+        for (input, expected) in zip(inputs, cornerColors) {
+            let frame = try makeFrame(width: 8, height: 8) { _, _ in input }
+            let data = try renderAndRead(
+                renderer: renderer,
+                frame: frame,
+                asset: asset,
+                uniforms: uniforms,
+                outputSize: CGSize(width: 1, height: 1)
+            )
+            assertRGB(data, x: 0, y: 0, width: 1, expected: expected, accuracy: 2)
+        }
+    }
+
+    func testIntermediateLUTPointMatchesCPUTrilinearWithinTwoBytes() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeAsset(device: device, size: 2, colors: cornerColors)
+        let neutral = Float(128) / 255
+        let expected = cpuTrilinear(
+            colors: cornerColors,
+            coordinate: SIMD3(repeating: neutral)
+        )
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in
+            SIMD3(repeating: neutral)
+        }
+        let data = try renderAndRead(
+            renderer: renderer,
+            frame: frame,
+            asset: asset,
+            uniforms: makeUniforms(),
+            outputSize: CGSize(width: 1, height: 1)
+        )
+        assertRGB(data, x: 0, y: 0, width: 1, expected: expected, accuracy: 2)
+    }
+
+    func testNeutralP3InputAndIdentityLUTStayNeutralWithoutExtraReadbackGamma() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        let neutral = Float(128) / 255
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in
+            SIMD3(repeating: neutral)
+        }
+        let data = try renderAndRead(
+            renderer: renderer,
+            frame: frame,
+            asset: asset,
+            uniforms: makeUniforms(),
+            outputSize: CGSize(width: 8, height: 8)
+        )
+        assertRGB(data, x: 4, y: 4, width: 8, expected: SIMD3(repeating: neutral), accuracy: 1)
+        let index = (4 * 8 + 4) * 4
+        XCTAssertEqual(data[index], data[index + 1])
+        XCTAssertEqual(data[index + 1], data[index + 2])
+    }
+
+    func testReal33CubeRGBA32FloatUsesLinearSampling() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 33)
+        XCTAssertEqual(asset.lutTexture.pixelFormat, .rgba32Float)
+        XCTAssertEqual(asset.lutTexture.width, 33)
+        XCTAssertEqual(asset.lutTexture.height, 33)
+        XCTAssertEqual(asset.lutTexture.depth, 33)
+
+        // 84/255 maps to 10.54 grid cells. Nearest-neighbour would return
+        // 11/32 and differ from linear interpolation by more than 2/255.
+        let neutral = Float(84) / 255
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in
+            SIMD3(repeating: neutral)
+        }
+        let data = try renderAndRead(
+            renderer: renderer,
+            frame: frame,
+            asset: asset,
+            uniforms: makeUniforms(),
+            outputSize: CGSize(width: 1, height: 1)
+        )
+        assertRGB(data, x: 0, y: 0, width: 1, expected: SIMD3(repeating: neutral), accuracy: 2)
+    }
+
+    func testSameFrameAndUniformsRenderIdenticallyTwice() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeAsset(device: device, size: 2, colors: cornerColors)
+        let frame = try makeFrame(width: 8, height: 8) { x, y in
+            SIMD3(Float(x) / 7, Float(y) / 7, Float(x + y) / 14)
+        }
+        let uniforms = makeUniforms()
+        let first = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset, uniforms: uniforms,
+            outputSize: CGSize(width: 8, height: 8)
+        )
+        let second = try renderAndRead(
+            renderer: renderer, frame: frame, asset: asset, uniforms: uniforms,
+            outputSize: CGSize(width: 8, height: 8)
+        )
+        XCTAssertEqual(first, second)
+    }
+
+    func testQuarterTurnsAndAspectFillMatchExpectedVertices() throws {
+        let source = CGSize(width: 16, height: 8)
+        let landscape = PreviewGeometry.vertices(
+            sourceSize: source,
+            outputSize: CGSize(width: 64, height: 32),
+            orientation: .landscapeRight
+        )
+        XCTAssertEqual(landscape.count, 4)
+        XCTAssertEqual(landscape[0].uv, SIMD2(0, 1))
+        XCTAssertEqual(landscape[1].uv, SIMD2(1, 1))
+        XCTAssertEqual(landscape[2].uv, SIMD2(0, 0))
+        XCTAssertEqual(landscape[3].uv, SIMD2(1, 0))
+
+        let portrait = PreviewGeometry.vertices(
+            sourceSize: source,
+            outputSize: CGSize(width: 32, height: 64),
+            orientation: .portrait
+        )
+        XCTAssertEqual(portrait[0].uv, SIMD2(1, 1))
+        XCTAssertEqual(portrait[1].uv, SIMD2(1, 0))
+        XCTAssertEqual(portrait[2].uv, SIMD2(0, 1))
+        XCTAssertEqual(portrait[3].uv, SIMD2(0, 0))
+
+        let wide = PreviewGeometry.vertices(
+            sourceSize: CGSize(width: 400, height: 100),
+            outputSize: CGSize(width: 100, height: 100),
+            orientation: .landscapeRight
+        )
+        XCTAssertEqual(wide[0].position.x, -4, accuracy: 0.0001)
+        XCTAssertEqual(wide[0].position.y, -1, accuracy: 0.0001)
+
+        let tall = PreviewGeometry.vertices(
+            sourceSize: CGSize(width: 100, height: 400),
+            outputSize: CGSize(width: 100, height: 100),
+            orientation: .landscapeRight
+        )
+        XCTAssertEqual(tall[0].position.x, -1, accuracy: 0.0001)
+        XCTAssertEqual(tall[0].position.y, -4, accuracy: 0.0001)
+    }
+
+    func testFourColourSourceOrientationsHaveNoFlipOrDoubleRotation() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        let red = SIMD3<Float>(1, 0, 0)
+        let green = SIMD3<Float>(0, 1, 0)
+        let blue = SIMD3<Float>(0, 0, 1)
+        let white = SIMD3<Float>(1, 1, 1)
+        let frame = try makeFrame(width: 16, height: 8) { x, y in
+            if y < 4 { return x < 8 ? red : green }
+            return x < 8 ? blue : white
+        }
+        let cases: [(AVCaptureVideoOrientation, CGSize, [SIMD3<Float>])] = [
+            (.landscapeRight, CGSize(width: 64, height: 32), [red, green, blue, white]),
+            (.landscapeLeft, CGSize(width: 64, height: 32), [white, blue, green, red]),
+            (.portrait, CGSize(width: 32, height: 64), [blue, red, white, green]),
+            (.portraitUpsideDown, CGSize(width: 32, height: 64), [green, white, red, blue]),
+        ]
+        for (orientation, outputSize, expected) in cases {
+            let data = try renderAndRead(
+                renderer: renderer,
+                frame: frame,
+                asset: asset,
+                uniforms: makeUniforms(),
+                orientation: orientation,
+                outputSize: outputSize
+            )
+            let width = Int(outputSize.width)
+            let height = Int(outputSize.height)
+            let points = [
+                (width / 4, height / 4),
+                (width * 3 / 4, height / 4),
+                (width / 4, height * 3 / 4),
+                (width * 3 / 4, height * 3 / 4),
+            ]
+            for ((x, y), color) in zip(points, expected) {
+                assertRGB(data, x: x, y: y, width: width, expected: color, accuracy: 4)
+            }
+        }
+    }
+
+    func testOldCommandRetainsFrameAndAssetAcrossActivationAndModelRelease() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        var oldAsset: PreviewAsset? = try makeIdentityAsset(device: device, size: 2)
+        let newAsset = try makeAsset(device: device, size: 2, colors: cornerColors)
+        var frame: PreviewFrame? = try makeFrame(width: 8, height: 8) { _, _ in
+            SIMD3(1, 0, 0)
+        }
+        renderer.activate(oldAsset!)
+        let oldCommand = try renderer.renderOffscreenForTesting(
+            frame: frame!,
+            asset: oldAsset!,
+            uniforms: makeUniforms(),
+            orientation: .landscapeRight,
+            outputSize: CGSize(width: 1, height: 1)
+        )
+        renderer.activate(newAsset)
+        oldAsset = nil
+        frame = nil
+
+        let data = try waitAndRead(oldCommand)
+        assertRGB(data, x: 0, y: 0, width: 1, expected: SIMD3(1, 0, 0), accuracy: 2)
+        withExtendedLifetime(newAsset) {}
+    }
+
+    @MainActor
+    func testMetalViewUsesDisplayP3AndOrientationAttachesToGenericUIView() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let view = MetalCameraPreviewView(frame: .zero, device: nil)
+        renderer.attach(to: view)
+        let genericView: UIView = view
+        let orientationSource = CameraPreviewOrientationSource()
+        orientationSource.attach(to: genericView)
+
+        XCTAssertTrue(view.device === device)
+        XCTAssertTrue(view.delegate === renderer)
+        XCTAssertEqual(view.colorPixelFormat, .bgra8Unorm)
+        let colorSpace = try XCTUnwrap(view.colorspace)
+        let expectedColorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        XCTAssertTrue(CFEqual(colorSpace, expectedColorSpace))
+        XCTAssertTrue(view.framebufferOnly)
+        XCTAssertTrue(view.isPaused)
+        XCTAssertTrue(view.enableSetNeedsDisplay)
+        XCTAssertTrue(view.isOpaque)
+    }
+
+    private func makeUniforms() -> PreviewUniforms {
+        PreviewUniforms(
+            exposureEV: 0,
+            grainStrength: 0,
+            halationStrength: 0,
+            halationThreshold: 0,
+            seed: 1,
+            transferMode: 0,
+            flags: 0,
+            halationRadius: 0
+        )
+    }
+
+    private func makeIdentityAsset(device: MTLDevice, size: Int) throws -> PreviewAsset {
+        var colors: [SIMD3<Float>] = []
+        colors.reserveCapacity(size * size * size)
+        for blue in 0..<size {
+            for green in 0..<size {
+                for red in 0..<size {
+                    colors.append(SIMD3(
+                        Float(red) / Float(size - 1),
+                        Float(green) / Float(size - 1),
+                        Float(blue) / Float(size - 1)
+                    ))
+                }
+            }
+        }
+        return try makeAsset(device: device, size: size, colors: colors)
+    }
+
+    private func makeAsset(
+        device: MTLDevice,
+        size: Int,
+        colors: [SIMD3<Float>]
+    ) throws -> PreviewAsset {
+        XCTAssertEqual(colors.count, size * size * size)
+        let descriptor = MTLTextureDescriptor.texture3DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: size,
+            height: size,
+            depth: size,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        var rgba: [Float] = []
+        rgba.reserveCapacity(colors.count * 4)
+        for color in colors {
+            rgba.append(contentsOf: [color.x, color.y, color.z, 1])
+        }
+        rgba.withUnsafeBytes { bytes in
+            texture.replaceRegion(
+                MTLRegion(
+                    origin: MTLOrigin(x: 0, y: 0, z: 0),
+                    size: MTLSize(width: size, height: size, depth: size)
+                ),
+                mipmapLevel: 0,
+                withBytes: bytes.baseAddress!,
+                bytesPerRow: size * 4 * MemoryLayout<Float>.size,
+                bytesPerImage: size * size * 4 * MemoryLayout<Float>.size
+            )
+        }
+        return PreviewAsset(
+            recipeID: "test.only",
+            previewSeed: 1,
+            grainStrength: 0,
+            halationStrength: 0,
+            halationThreshold: 0,
+            halationRadius: 0,
+            lutTexture: texture
+        )
+    }
+
+    private func makeFrame(
+        width: Int,
+        height: Int,
+        color: (Int, Int) -> SIMD3<Float>
+    ) throws -> PreviewFrame {
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            [kCVPixelBufferMetalCompatibilityKey as String: true] as CFDictionary,
+            &pixelBuffer
+        )
+        guard status == kCVReturnSuccess, let pixelBuffer else {
+            throw PreviewRendererTestError.pixelBuffer
+        }
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
+              let chromaBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) else {
+            throw PreviewRendererTestError.pixelPlane
+        }
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+        for row in 0..<height {
+            for column in 0..<width {
+                let ycc = encodedYCbCr(color(column, row))
+                yBase.assumingMemoryBound(to: UInt8.self)[row * yStride + column] = ycc.y
+            }
+        }
+        let chromaWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+        let chromaHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+        for row in 0..<chromaHeight {
+            for column in 0..<chromaWidth {
+                let ycc = encodedYCbCr(color(column * 2, row * 2))
+                let address = chromaBase.assumingMemoryBound(to: UInt8.self)
+                    .advanced(by: row * chromaStride + column * 2)
+                address[0] = ycc.cb
+                address[1] = ycc.cr
+            }
+        }
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_P3_D65,
+            .shouldPropagate
+        )
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            .shouldPropagate
+        )
+        CVBufferSetAttachment(
+            pixelBuffer,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_sRGB,
+            .shouldPropagate
+        )
+        return PreviewFrame(
+            pixelBuffer: pixelBuffer,
+            format: try PreviewInputFormat.inspect(pixelBuffer)
+        )
+    }
+
+    private func encodedYCbCr(_ rgb: SIMD3<Float>) -> (y: UInt8, cb: UInt8, cr: UInt8) {
+        let rgb = simd_clamp(rgb, SIMD3(repeating: 0), SIMD3(repeating: 1))
+        let y = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+        let cb = (rgb.z - y) / 1.8556
+        let cr = (rgb.x - y) / 1.5748
+        return (byte(y), byte(cb + 0.5), byte(cr + 0.5))
+    }
+
+    private func byte(_ value: Float) -> UInt8 {
+        UInt8(min(max((value * 255).rounded(), 0), 255))
+    }
+
+    private func renderAndRead(
+        renderer: MetalPreviewRenderer,
+        frame: PreviewFrame,
+        asset: PreviewAsset,
+        uniforms: PreviewUniforms,
+        orientation: AVCaptureVideoOrientation = .landscapeRight,
+        outputSize: CGSize
+    ) throws -> Data {
+        let command = try renderer.renderOffscreenForTesting(
+            frame: frame,
+            asset: asset,
+            uniforms: uniforms,
+            orientation: orientation,
+            outputSize: outputSize
+        )
+        return try waitAndRead(command)
+    }
+
+    private func waitAndRead(_ render: PreviewOffscreenRender) throws -> Data {
+        render.commandBuffer.waitUntilCompleted()
+        guard render.commandBuffer.status == .completed else {
+            throw PreviewRendererTestError.gpu(
+                render.commandBuffer.error?.localizedDescription ?? "unknown Metal error"
+            )
+        }
+        var data = Data(count: render.bytesPerRow * render.height)
+        data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            render.texture.getBytes(
+                bytes.baseAddress!,
+                bytesPerRow: render.bytesPerRow,
+                from: MTLRegionMake2D(0, 0, render.width, render.height),
+                mipmapLevel: 0
+            )
+        }
+        return data
+    }
+
+    private func assertRGB(
+        _ data: Data,
+        x: Int,
+        y: Int,
+        width: Int,
+        expected: SIMD3<Float>,
+        accuracy: Int,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let index = (y * width + x) * 4
+        let actual = [Int(data[index + 2]), Int(data[index + 1]), Int(data[index])]
+        let expectedBytes = (expected * 255).rounded()
+        for channel in 0..<3 {
+            XCTAssertLessThanOrEqual(
+                abs(actual[channel] - Int(expectedBytes[channel])),
+                accuracy,
+                "channel \(channel): actual \(actual), expected \(expectedBytes)",
+                file: file,
+                line: line
+            )
+        }
+    }
+
+    private func cpuTrilinear(
+        colors: [SIMD3<Float>],
+        coordinate: SIMD3<Float>
+    ) -> SIMD3<Float> {
+        func corner(_ red: Int, _ green: Int, _ blue: Int) -> SIMD3<Float> {
+            colors[blue * 4 + green * 2 + red]
+        }
+        var result = SIMD3<Float>(repeating: 0)
+        for blue in 0...1 {
+            for green in 0...1 {
+                for red in 0...1 {
+                    let weight = (red == 0 ? 1 - coordinate.x : coordinate.x)
+                        * (green == 0 ? 1 - coordinate.y : coordinate.y)
+                        * (blue == 0 ? 1 - coordinate.z : coordinate.z)
+                    result += corner(red, green, blue) * weight
+                }
+            }
+        }
+        return result
+    }
+}

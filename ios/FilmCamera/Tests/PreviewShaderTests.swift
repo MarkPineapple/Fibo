@@ -1,16 +1,6 @@
 import XCTest
 import Metal
-
-struct PreviewUniforms: Equatable {
-    var exposureEV: Float
-    var grainStrength: Float
-    var halationStrength: Float
-    var halationThreshold: Float
-    var seed: UInt32
-    var transferMode: UInt32
-    var flags: UInt32
-    var halationRadius: UInt32
-}
+@testable import FilmCamera
 
 final class PreviewShaderTests: XCTestCase {
     func testOfflinePreviewLibraryHasEntryPointsAndSafeUniformLayout() throws {

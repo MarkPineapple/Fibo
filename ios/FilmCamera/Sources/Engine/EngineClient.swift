@@ -39,6 +39,8 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
         }
     }
 
+    var metalDevice: MTLDevice { device }
+
     deinit { spk_engine_destroy(engine) }
 
     func prepare(operation: UUID) {
