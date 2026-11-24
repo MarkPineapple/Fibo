@@ -19,6 +19,8 @@ targets:
       - path: ../build/engine-iphoneos/EngineResources
         type: folder
         buildPhase: resources
+      - path: ../build/preview-iphoneos/preview.metallib
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.spektralab.ios.FilmCamera
@@ -45,6 +47,8 @@ targets:
         buildPhase: resources
       - path: ../build/engine-iphoneos/EngineResources
         type: folder
+        buildPhase: resources
+      - path: ../build/preview-iphoneos/preview.metallib
         buildPhase: resources
     dependencies:
       - target: FilmCamera

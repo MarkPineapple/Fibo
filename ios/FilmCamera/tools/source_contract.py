@@ -149,7 +149,7 @@ class SourceContractTests(unittest.TestCase):
 
     def test_no_preview_or_raw_shortcuts(self):
         sources = "\n".join(p.read_text(encoding="utf-8") for p in (HERE / "Sources").rglob("*.swift"))
-        for forbidden in ["CVMetalTextureCache", "CIRAWFilter", "isProRAWEnabled", "captureVideo"]:
+        for forbidden in ["CIRAWFilter", "isProRAWEnabled", "captureVideo"]:
             self.assertNotIn(forbidden, sources)
         self.assertNotIn("SpektraLab", (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8"))
 
@@ -172,6 +172,128 @@ class SourceContractTests(unittest.TestCase):
             'session.render("live")', 'session.render("preview")',
         ]:
             self.assertNotIn(forbidden, text)
+
+    def test_offline_preview_metallib_build_and_bundle_contract(self):
+        script_path = HERE / "tools/build_preview_metallib.sh"
+        test_path = HERE / "Tests/PreviewShaderTests.swift"
+        self.assertTrue(script_path.is_file(), f"missing build script: {script_path}")
+        self.assertTrue(test_path.is_file(), f"missing shader tests: {test_path}")
+        script = script_path.read_text(encoding="utf-8")
+        for token in [
+            "set -euo pipefail", "mkdir -p ios/build/preview-iphoneos",
+            "xcrun -sdk iphoneos metal", "-fmetal-math-mode=safe",
+            "-fmetal-math-fp32-functions=precise", "-mios-version-min=17.0",
+            "-Werror", "xcrun -sdk iphoneos metallib", "metal-readobj",
+            '--file-headers ios/build/preview-iphoneos/preview.metallib',
+            '[[ "$major" == "17" ]]',
+        ]:
+            self.assertIn(token, script)
+
+        project = (HERE / "project.yml").read_text(encoding="utf-8")
+        self.assertNotIn("PreviewShaders", project)
+        resource = "- path: ../build/preview-iphoneos/preview.metallib"
+        self.assertEqual(2, project.count(resource),
+                         "app and test must both bundle the offline metallib")
+
+        swift = test_path.read_text(encoding="utf-8")
+        for token in [
+            'Bundle.main.url(forResource: "preview", withExtension: "metallib")',
+            "device.makeLibrary(URL: url)",
+            'library.makeFunction(name: "previewVertex")',
+            'library.makeFunction(name: "previewFragment")',
+            "MemoryLayout<PreviewUniforms>.size, 32",
+            "MemoryLayout<PreviewUniforms>.stride, 32",
+        ]:
+            self.assertIn(token, swift)
+
+    def test_preview_shader_reuses_verbatim_cctf_and_orders_color_pipeline(self):
+        shader_path = HERE / "PreviewShaders/preview.metal"
+        self.assertTrue(shader_path.is_file(), f"missing preview shader: {shader_path}")
+        preview = shader_path.read_text(encoding="utf-8")
+        engine = (ROOT / "engine/src/shaders/nodes.metal").read_text(encoding="utf-8")
+
+        def metal_function(text, name):
+            start = text.index(f"inline float {name}(")
+            opening = text.index("{", start)
+            depth = 0
+            for index in range(opening, len(text)):
+                if text[index] == "{":
+                    depth += 1
+                elif text[index] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return text[start:index + 1]
+            raise AssertionError(f"unterminated Metal function: {name}")
+
+        for name in ("spow", "cctf_decode_mode", "cctf_encode_mode"):
+            self.assertEqual(metal_function(engine, name), metal_function(preview, name),
+                             f"{name} must be copied verbatim from the engine")
+
+        colour = (ROOT / "engine/src/core/colour.cpp").read_text(encoding="utf-8")
+        self.assertIn("enum class Cctf { Srgb, ProPhoto, Adobe, Bt, Identity };", colour)
+        self.assertIn('{"Display P3", Cctf::Srgb}', colour)
+        self.assertIn('{"ITU-R BT.709", Cctf::Bt}', colour)
+
+        fragment = preview[preview.index("fragment float4 previewFragment"):]
+        ordered = [
+            "float3 ycc =", "rgb.r = ycc.x + kFullRange709[2]",
+            "float3 linear = float3(", "exp2(uniforms.exposureEV)",
+            "float3 encoded = clamp(float3(", "cctf_encode_mode(linear.r, 0u)",
+            "float3 coordinate =", "lut.sample(lutSampler, coordinate)",
+            "return float4(graded, 1.0f)",
+        ]
+        positions = [fragment.index(token) for token in ordered]
+        self.assertEqual(sorted(positions), positions)
+        self.assertEqual(3, fragment.count("cctf_decode_mode(rgb."))
+        self.assertEqual(3, fragment.count("cctf_encode_mode(linear."))
+        for token in ("1.5748f", "-0.187324f", "-0.468124f", "1.8556f"):
+            self.assertIn(token, preview)
+        for token in [
+            "chroma.x - 0.5f", "chroma.y - 0.5f", "filter::linear",
+            "address::clamp_to_edge", "lut.get_width()",
+        ]:
+            self.assertIn(token, fragment)
+        for disabled in [
+            "uniforms.flags", "uniforms.grainStrength", "uniforms.halationStrength",
+            "uniforms.halationThreshold", "uniforms.seed", "uniforms.halationRadius",
+        ]:
+            self.assertNotIn(disabled, fragment)
+
+        production = "\n".join(
+            [preview] + [path.read_text(encoding="utf-8")
+                         for path in (HERE / "Sources/Preview").rglob("*.swift")])
+        for forbidden in ("waitUntilCompleted", "getBytes", "spk_render", "spk_open"):
+            self.assertNotIn(forbidden, production)
+
+    def test_preview_uniform_layout_matches_swift_and_effects_start_disabled(self):
+        shader_path = HERE / "PreviewShaders/preview.metal"
+        test_path = HERE / "Tests/PreviewShaderTests.swift"
+        self.assertTrue(shader_path.is_file(), f"missing preview shader: {shader_path}")
+        self.assertTrue(test_path.is_file(), f"missing shader tests: {test_path}")
+        preview = shader_path.read_text(encoding="utf-8")
+        swift = test_path.read_text(encoding="utf-8")
+        metal_match = re.search(r"struct PreviewUniforms\s*\{(.*?)\};", preview, re.S)
+        swift_match = re.search(r"struct PreviewUniforms[^{]*\{(.*?)\n\}", swift, re.S)
+        self.assertIsNotNone(metal_match)
+        self.assertIsNotNone(swift_match)
+        metal_fields = re.findall(r"^\s*(float|uint)\s+(\w+);", metal_match.group(1), re.M)
+        swift_fields = re.findall(r"^\s*var\s+(\w+):\s+(Float|UInt32)", swift_match.group(1), re.M)
+        names = [
+            "exposureEV", "grainStrength", "halationStrength", "halationThreshold",
+            "seed", "transferMode", "flags", "halationRadius",
+        ]
+        self.assertEqual([("float", name) for name in names[:4]] +
+                         [("uint", name) for name in names[4:]], metal_fields)
+        self.assertEqual([(name, "Float") for name in names[:4]] +
+                         [(name, "UInt32") for name in names[4:]], swift_fields)
+        self.assertIn("struct PreviewUniforms: Equatable", swift)
+        self.assertIn("flags: 0", swift)
+        self.assertIn("XCTAssertEqual(uniforms.flags, 0)", swift)
+        for index, name in enumerate(names):
+            self.assertIn(
+                f"MemoryLayout<PreviewUniforms>.offset(of: \\.{name}), {index * 4}",
+                swift,
+            )
 
 
 if __name__ == "__main__":
