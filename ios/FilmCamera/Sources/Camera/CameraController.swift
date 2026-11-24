@@ -8,7 +8,13 @@ protocol CameraDriving: AnyObject {
                  orientation: AVCaptureVideoOrientation) async throws -> CapturedSource
 }
 
-final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+protocol PreviewFrameConsuming: AnyObject {
+    func consume(_ frame: PreviewFrame)
+    func rejectPreviewFrame(reason: String)
+}
+
+final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDelegate,
+                                AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private struct PendingCapture {
         let settings: CaptureSettings
         let grainSeed: Int
@@ -20,6 +26,12 @@ final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDele
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "org.spektralab.ios.FilmCamera.camera", qos: .userInitiated)
     private let output = AVCapturePhotoOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let previewQueue = DispatchQueue(
+        label: "org.spektralab.ios.FilmCamera.preview-input",
+        qos: .userInteractive
+    )
+    weak var previewSink: PreviewFrameConsuming?
     private let inbox = SourceInbox()
     private var configured = false
     private var pending: [Int64: PendingCapture] = [:]
@@ -64,7 +76,42 @@ final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDele
             $0.width == wanted.width && $0.height == wanted.height
         }) else { throw CaptureError.unsupported12MP }
         output.maxPhotoDimensions = wanted
+        configurePreview(device: device)
         configured = true
+    }
+
+    private func configurePreview(device: AVCaptureDevice) {
+        session.automaticallyConfiguresCaptureDeviceForWideColor = false
+        guard device.activeFormat.supportedColorSpaces.contains(.P3_D65),
+              session.canAddOutput(videoOutput) else {
+            previewSink?.rejectPreviewFrame(reason: "设备不支持所需的 P3 预览输入")
+            return
+        }
+
+        session.addOutput(videoOutput)
+        guard videoOutput.availableVideoPixelFormatTypes.contains(PreviewInputFormat.fullRange420) else {
+            session.removeOutput(videoOutput)
+            previewSink?.rejectPreviewFrame(reason: "设备不支持 full-range 420 预览输入")
+            return
+        }
+
+        do {
+            try device.lockForConfiguration()
+        } catch {
+            session.removeOutput(videoOutput)
+            previewSink?.rejectPreviewFrame(
+                reason: "无法启用 P3 预览输入：\(error.localizedDescription)"
+            )
+            return
+        }
+        device.activeColorSpace = .P3_D65
+        device.unlockForConfiguration()
+
+        videoOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: PreviewInputFormat.fullRange420
+        ]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(self, queue: previewQueue)
     }
 
     func capture(settings: CaptureSettings, grainSeed: Int,
@@ -87,6 +134,21 @@ final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDele
                     settings: settings, grainSeed: grainSeed, continuation: continuation)
                 self.output.capturePhoto(with: photoSettings, delegate: self)
             }
+        }
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        guard output === videoOutput,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        do {
+            let format = try PreviewInputFormat.inspect(pixelBuffer)
+            previewSink?.consume(PreviewFrame(pixelBuffer: pixelBuffer, format: format))
+        } catch {
+            previewSink?.rejectPreviewFrame(reason: String(describing: error))
         }
     }
 
