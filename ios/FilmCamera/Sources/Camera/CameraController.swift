@@ -13,6 +13,28 @@ protocol PreviewFrameConsuming: AnyObject {
     func rejectPreviewFrame(reason: String)
 }
 
+struct PreviewCapabilityNegotiation {
+    var supportsP3: (AVCaptureDevice) -> Bool
+    var canAddOutput: (AVCaptureSession, AVCaptureVideoDataOutput) -> Bool
+    var supportsFullRange420: (AVCaptureVideoDataOutput) -> Bool
+    var lockDevice: (AVCaptureDevice) throws -> Void
+
+    static let live = PreviewCapabilityNegotiation(
+        supportsP3: { device in
+            device.activeFormat.supportedColorSpaces.contains(.P3_D65)
+        },
+        canAddOutput: { session, videoOutput in
+            session.canAddOutput(videoOutput)
+        },
+        supportsFullRange420: { videoOutput in
+            videoOutput.availableVideoPixelFormatTypes.contains(PreviewInputFormat.fullRange420)
+        },
+        lockDevice: { device in
+            try device.lockForConfiguration()
+        }
+    )
+}
+
 final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDelegate,
                                 AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private struct PendingCapture {
@@ -31,10 +53,16 @@ final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDele
         label: "org.spektralab.ios.FilmCamera.preview-input",
         qos: .userInteractive
     )
+    private let previewNegotiation: PreviewCapabilityNegotiation
     weak var previewSink: PreviewFrameConsuming?
     private let inbox = SourceInbox()
     private var configured = false
     private var pending: [Int64: PendingCapture] = [:]
+
+    init(previewNegotiation: PreviewCapabilityNegotiation = .live) {
+        self.previewNegotiation = previewNegotiation
+        super.init()
+    }
 
     func start() async throws {
         guard await AVCaptureDevice.requestAccess(for: .video) else { throw CaptureError.cameraPermissionDenied }
@@ -82,21 +110,24 @@ final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDele
 
     private func configurePreview(device: AVCaptureDevice) {
         session.automaticallyConfiguresCaptureDeviceForWideColor = false
-        guard device.activeFormat.supportedColorSpaces.contains(.P3_D65),
-              session.canAddOutput(videoOutput) else {
+        guard previewNegotiation.supportsP3(device) else {
             previewSink?.rejectPreviewFrame(reason: "设备不支持所需的 P3 预览输入")
+            return
+        }
+        guard previewNegotiation.canAddOutput(session, videoOutput) else {
+            previewSink?.rejectPreviewFrame(reason: "相机会话无法添加预览输出")
             return
         }
 
         session.addOutput(videoOutput)
-        guard videoOutput.availableVideoPixelFormatTypes.contains(PreviewInputFormat.fullRange420) else {
+        guard previewNegotiation.supportsFullRange420(videoOutput) else {
             session.removeOutput(videoOutput)
             previewSink?.rejectPreviewFrame(reason: "设备不支持 full-range 420 预览输入")
             return
         }
 
         do {
-            try device.lockForConfiguration()
+            try previewNegotiation.lockDevice(device)
         } catch {
             session.removeOutput(videoOutput)
             previewSink?.rejectPreviewFrame(

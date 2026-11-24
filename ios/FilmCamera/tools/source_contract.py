@@ -153,6 +153,64 @@ class SourceContractTests(unittest.TestCase):
             self.assertNotIn(forbidden, sources)
         self.assertNotIn("SpektraLab", (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8"))
 
+    def test_preview_callback_queue_uses_real_avfoundation_api(self):
+        tests = (HERE / "Tests/CameraPreviewCaptureTests.swift").read_text(encoding="utf-8")
+        self.assertIn("videoOutput.sampleBufferCallbackQueue?.label", tests)
+        self.assertNotIn("sampleBufferDelegateQueue", tests)
+
+    def test_preview_negotiation_fallbacks_preserve_real_photo_capture(self):
+        camera = (HERE / "Sources/Camera/CameraController.swift").read_text(encoding="utf-8")
+        for token in [
+            "struct PreviewCapabilityNegotiation", "static let live",
+            "init(previewNegotiation: PreviewCapabilityNegotiation = .live)",
+            "previewNegotiation.supportsP3(device)",
+            "previewNegotiation.canAddOutput(session, videoOutput)",
+            "previewNegotiation.supportsFullRange420(videoOutput)",
+            "previewNegotiation.lockDevice(device)",
+        ]:
+            self.assertIn(token, camera)
+        configure = camera[camera.index("private func configurePreview"):]
+        configure = configure[:configure.index("func capture(settings:")]
+        ordered = [
+            "session.automaticallyConfiguresCaptureDeviceForWideColor = false",
+            "previewNegotiation.supportsP3(device)",
+            "previewNegotiation.canAddOutput(session, videoOutput)",
+            "session.addOutput(videoOutput)",
+            "previewNegotiation.supportsFullRange420(videoOutput)",
+            "previewNegotiation.lockDevice(device)",
+            "device.activeColorSpace = .P3_D65",
+            "videoOutput.videoSettings =",
+            "videoOutput.alwaysDiscardsLateVideoFrames = true",
+            "videoOutput.setSampleBufferDelegate(self, queue: previewQueue)",
+        ]
+        positions = [configure.index(token) for token in ordered]
+        self.assertEqual(sorted(positions), positions)
+
+        tests = (HERE / "Tests/CameraPreviewCaptureTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testUnsupportedP3FallsBackToReal12MPCapture",
+            "testUnavailableFullRangeFallsBackToReal12MPCapture",
+            "testCannotAddPreviewOutputFallsBackToReal12MPCapture",
+            "testPreviewLockFailureFallsBackToReal12MPCapture",
+            "try await controller.capture(", "source.width, 4032", "source.height, 3024",
+            "photoOutput.maxPhotoDimensions.width, 4032",
+            "photoOutput.maxPhotoDimensions.height, 3024",
+        ]:
+            self.assertIn(token, tests)
+        self.assertNotIn("CapturedSource(", tests)
+
+    def test_preview_restart_test_uses_frame_generations_without_sleep(self):
+        tests = (HERE / "Tests/CameraPreviewCaptureTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testStopStartDeliversNewFirstFrameAndStopsAgain",
+            "expectFirstFrameInNextGeneration", "firstFrameGenerations, [1, 2]",
+            "XCTAssertTrue(controller.session.isRunning)",
+            "XCTAssertFalse(controller.session.isRunning)",
+            "drainPreviewCallbacks", "sampleBufferCallbackQueue",
+        ]:
+            self.assertIn(token, tests)
+        self.assertNotRegex(tests, r"(?i)(?:Thread|Task)\.sleep|sleep\(")
+
     def test_preview_baker_uses_shipping_full_render_and_verifies_before_write(self):
         path = HERE / "tools/bake_preview_lut.py"
         self.assertTrue(path.is_file(), f"missing preview baker: {path}")
