@@ -6,6 +6,7 @@ struct CameraScreen: View {
     let model: CameraViewModel
     let session: AVCaptureSession
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var interfaceOrientation: UIInterfaceOrientation = .unknown
 
     var body: some View {
         ZStack {
@@ -20,7 +21,11 @@ struct CameraScreen: View {
                 .padding(.horizontal)
                 .frame(minHeight: 44)
 
-                NativeCameraPreview(session: session)
+                NativeCameraPreview(session: session, onInterfaceOrientationChange: { orientation in
+                    DispatchQueue.main.async {
+                        if interfaceOrientation != orientation { interfaceOrientation = orientation }
+                    }
+                })
                     .clipShape(Rectangle())
                     .accessibilityLabel("原生相机取景")
                     .frame(maxWidth: .infinity, minHeight: 120, maxHeight: .infinity)
@@ -114,23 +119,34 @@ struct CameraScreen: View {
         }
     }
 
+    private func jobMessage(_ job: CaptureJob) -> String {
+        if job.state == .waitingMemory {
+            return "等待足够内存；不会降低成片质量。回到前台后自动重试"
+        }
+        return job.failureMessage ?? "照片尚未保存"
+    }
+
     @ViewBuilder
     private func jobRow(_ job: CaptureJob) -> some View {
         if dynamicTypeSize.isAccessibilitySize {
             VStack(alignment: .leading, spacing: 8) {
-                Text(job.failureMessage ?? "照片尚未保存")
+                Text(jobMessage(job))
                 HStack {
-                    Button("重试") { retry(job.id) }
-                        .frame(minWidth: 64, minHeight: 44)
+                    if job.state != .waitingMemory {
+                        Button("重试") { retry(job.id) }
+                            .frame(minWidth: 64, minHeight: 44)
+                    }
                     Button("移除") { discard(job.id) }
                         .frame(minWidth: 64, minHeight: 44)
                 }
             }
         } else {
             HStack {
-                Text(job.failureMessage ?? "照片尚未保存")
-                Button("重试") { retry(job.id) }
-                    .frame(minWidth: 64, minHeight: 44)
+                Text(jobMessage(job))
+                if job.state != .waitingMemory {
+                    Button("重试") { retry(job.id) }
+                        .frame(minWidth: 64, minHeight: 44)
+                }
                 Button("移除") { discard(job.id) }
                     .frame(minWidth: 64, minHeight: 44)
             }
@@ -145,12 +161,10 @@ struct CameraScreen: View {
         do { try model.coordinator.discard(id) } catch { model.banner = String(describing: error) }
     }
 
-    private func currentOrientation() -> AVCaptureVideoOrientation {
-        switch UIDevice.current.orientation {
-        case .landscapeLeft: return .landscapeRight
-        case .landscapeRight: return .landscapeLeft
-        case .portraitUpsideDown: return .portraitUpsideDown
-        default: return .portrait
+    private func currentOrientation() throws -> AVCaptureVideoOrientation {
+        guard let orientation = CaptureOrientation.videoOrientation(for: interfaceOrientation) else {
+            throw CaptureError.failed("无法确认拍摄方向，请保持设备方向稳定后重试")
         }
+        return orientation
     }
 }

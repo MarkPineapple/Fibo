@@ -129,6 +129,37 @@ final class CaptureProcessorTests: XCTestCase {
         XCTAssertEqual(result.metrics, metrics)
     }
 
+    func testProcessorPropagatesSourceMetadataFailureWithoutPhotosSave() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let sourceURL = folder.appendingPathComponent("missing.heic")
+        let source = CapturedSource(id: UUID(), url: sourceURL, settings: CaptureSettings(), grainSeed: 42,
+                                    codec: "heic", width: 4032, height: 3024, createdAt: Date())
+        let image = try FixtureImages.displayP3Image12MP()
+        let metrics = RenderMetrics(rowStridePixels: 4032, engineMilliseconds: 1,
+                                    peakFootprint: 1, engineHeldBytes: 1)
+        let renderer = CaptureRendererSpy { _ in RenderedPhoto(image: image, metrics: metrics) }
+        let photos = PhotoSavingSpy { _ in
+            XCTFail("metadata failure must not save Photos")
+            return "unexpected"
+        }
+        let processor = CaptureProcessor(renderer: renderer, photos: photos)
+        let operation = UUID()
+        processor.prepare(operation: operation)
+
+        do {
+            _ = try await processor.process(source, operation: operation)
+            XCTFail("metadata failure must propagate")
+        } catch {
+            XCTAssertEqual(error as? CaptureError, .failed("无法读取原始照片元数据"))
+        }
+
+        XCTAssertTrue(photos.savedURLs.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: folder.appendingPathComponent("final.heic").path))
+    }
+
     func testProcessorCancelOnlyForwardsToRenderer() throws {
         let renderer = CaptureRendererSpy { _ in throw CaptureError.failed("render must not run") }
         let photos = PhotoSavingSpy { _ in

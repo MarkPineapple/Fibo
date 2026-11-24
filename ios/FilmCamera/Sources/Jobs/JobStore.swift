@@ -3,10 +3,14 @@ import Foundation
 final class JobStore {
     let root: URL
     private(set) var recoveryWarning: String?
+    private let removeItem: (URL) throws -> Void
 
-    init(root: URL? = nil) {
+    init(root: URL? = nil, removeItem: @escaping (URL) throws -> Void = {
+        try FileManager.default.removeItem(at: $0)
+    }) {
         self.root = root ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("FilmCamera/Jobs", isDirectory: true)
+        self.removeItem = removeItem
     }
 
     func adopt(_ source: CapturedSource) throws -> CaptureJob {
@@ -63,7 +67,7 @@ final class JobStore {
         guard job.state != .running && job.state != .saving else {
             throw CaptureError.failed("运行中的任务不能删除")
         }
-        try FileManager.default.removeItem(at: root.appendingPathComponent(job.id.uuidString, isDirectory: true))
+        try removeItem(at: root.appendingPathComponent(job.id.uuidString, isDirectory: true))
     }
 
     private func isUnreadable(_ folder: URL) -> Bool {
@@ -125,7 +129,7 @@ final class JobStore {
                 job.state = .needsRetry
                 job.failureMessage = "相册保存未确认，请先检查相册；重试可能产生重复"
             case .saved:
-                try FileManager.default.removeItem(at: folder)
+                try removeItem(at: folder)
                 continue
             case .queued, .waitingMemory, .needsRetry, .failed:
                 break

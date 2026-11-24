@@ -21,7 +21,7 @@ enum HEICWriter {
         guard let destination = CGImageDestinationCreateWithURL(partial as CFURL, UTType.heic.identifier as CFString, 1, nil) else {
             throw CaptureError.failed("HEIC encoder is unavailable")
         }
-        var properties = metadata(from: source)
+        var properties = try metadata(from: source)
         properties[kCGImagePropertyOrientation] = 1
         properties[kCGImageDestinationLossyCompressionQuality] = quality
         properties[kCGImageDestinationEmbedThumbnail] = false
@@ -39,9 +39,11 @@ enum HEICWriter {
         }
     }
 
-    private static func metadata(from source: URL) -> [CFString: Any] {
+    private static func metadata(from source: URL) throws -> [CFString: Any] {
         guard let file = CGImageSourceCreateWithURL(source as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let all = CGImageSourceCopyPropertiesAtIndex(file, 0, nil) as? [CFString: Any] else { return [:] }
+              let all = CGImageSourceCopyPropertiesAtIndex(file, 0, nil) as? [CFString: Any] else {
+            throw CaptureError.failed("无法读取原始照片元数据")
+        }
         var out: [CFString: Any] = [:]
         if var exif = all[kCGImagePropertyExifDictionary] as? [CFString: Any] {
             for key in [kCGImagePropertyExifPixelXDimension, kCGImagePropertyExifPixelYDimension,

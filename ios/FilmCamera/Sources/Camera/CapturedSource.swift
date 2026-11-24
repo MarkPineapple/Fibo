@@ -1,5 +1,19 @@
+import AVFoundation
 import Foundation
 import ImageIO
+import UIKit
+
+enum CaptureOrientation {
+    static func videoOrientation(for interfaceOrientation: UIInterfaceOrientation) -> AVCaptureVideoOrientation? {
+        switch interfaceOrientation {
+        case .portrait: return .portrait
+        case .portraitUpsideDown: return .portraitUpsideDown
+        case .landscapeLeft: return .landscapeLeft
+        case .landscapeRight: return .landscapeRight
+        default: return nil
+        }
+    }
+}
 
 enum CaptureError: Error, Equatable {
     case cameraPermissionDenied, photoPermissionDenied, unsupported12MP, queueFull, cancelled

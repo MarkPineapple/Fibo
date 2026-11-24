@@ -78,6 +78,32 @@ final class RenderCoordinatorTests: XCTestCase {
         XCTAssertTrue(admitted.jobs.isEmpty)
     }
 
+    func testWaitingMemoryReadmitsOnForegroundWithoutManualRetry() async throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        let processor = ProcessingSpy()
+        let memory = MemoryPolicySpy(allowed: false)
+        let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor, memory: memory)
+        try coordinator.enqueue(try makeSources(count: 1, inboxRoot: inbox)[0])
+        await coordinator.drainForTesting()
+        XCTAssertEqual(coordinator.jobs.first?.state, .waitingMemory)
+        XCTAssertTrue(coordinator.jobs.first?.failureMessage?.contains("不会降低成片质量") == true)
+        XCTAssertTrue(processor.seeds.isEmpty)
+
+        coordinator.interrupt()
+        XCTAssertEqual(coordinator.jobs.first?.state, .waitingMemory)
+        memory.allowed = true
+        coordinator.resume(cameraIsLive: true)
+        await coordinator.drainForTesting()
+
+        XCTAssertEqual(processor.savedAssetIDs.count, 1)
+        XCTAssertEqual(processor.seeds.count, 1)
+        XCTAssertTrue(coordinator.jobs.isEmpty)
+    }
+
     func testInterruptBeforePumpTaskStartsNeverCallsProcessor() async throws {
         let root = temporaryJobRoot(), inbox = temporaryJobRoot()
         defer {
@@ -158,61 +184,132 @@ final class RenderCoordinatorTests: XCTestCase {
             atPath: interrupted.source.url.deletingLastPathComponent().appendingPathComponent("final.heic").path))
     }
 
-    func testRetryBeforeCancelledProcessExitsDoesNotOverwriteNewAttempt() async throws {
+    func testInterruptDuringRenderBlocksRetryUntilOldProcessSettlesAndKeepsSingleAsset() async throws {
         let root = temporaryJobRoot(), inbox = temporaryJobRoot()
         defer {
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.removeItem(at: inbox)
         }
-        let processor = ProcessingSpy(holdUntilCancel: true)
+        let processor = ProcessingSpy(holdFirstAtStage: .render)
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
         let source = try makeSources(count: 1, inboxRoot: inbox)[0]
         try coordinator.enqueue(source)
         await processor.waitUntilStarted()
+        await processor.waitUntilFirstHold()
 
         coordinator.interrupt()
-        try coordinator.retry(source.id)
-        XCTAssertEqual(coordinator.jobs.first?.attempt, 1)
-        XCTAssertEqual(coordinator.jobs.first?.state, .queued)
-        coordinator.resume(cameraIsLive: true)
-        XCTAssertEqual(processor.seeds, [source.grainSeed])
-        await coordinator.drainForTesting()
-
-        XCTAssertTrue(coordinator.jobs.isEmpty)
-        XCTAssertEqual(processor.preparedIDs, [source.id, source.id])
-        XCTAssertEqual(processor.seeds, [source.grainSeed, source.grainSeed])
-        XCTAssertEqual(processor.maximumConcurrentJobs, 1)
-        XCTAssertEqual(coordinator.lastEvent, "已存入相册")
-    }
-
-    func testRetryBeforeSuccessfulProcessExitsCannotConsumeNewAttempt() async throws {
-        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
-        defer {
-            try? FileManager.default.removeItem(at: root)
-            try? FileManager.default.removeItem(at: inbox)
+        XCTAssertThrowsError(try coordinator.retry(source.id)) { error in
+            XCTAssertTrue(String(describing: error).contains("上次处理尚未结束"))
         }
-        let processor = ProcessingSpy(holdFirstUntilRelease: true)
-        let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
-                                            memory: MemoryPolicySpy(allowed: true))
-        let source = try makeSources(count: 1, inboxRoot: inbox)[0]
-        try coordinator.enqueue(source)
-        await processor.waitUntilStarted()
-
-        coordinator.interrupt()
-        try coordinator.retry(source.id)
-        XCTAssertEqual(coordinator.jobs.first?.attempt, 1)
-        XCTAssertEqual(coordinator.jobs.first?.state, .queued)
+        XCTAssertEqual(coordinator.jobs.first?.attempt, 0)
+        XCTAssertEqual(coordinator.jobs.first?.state, .needsRetry)
         coordinator.resume(cameraIsLive: true)
-        XCTAssertEqual(processor.seeds, [source.grainSeed])
         processor.releaseFirst()
         await coordinator.drainForTesting()
 
-        XCTAssertTrue(coordinator.jobs.isEmpty)
-        XCTAssertEqual(processor.preparedIDs, [source.id, source.id])
-        XCTAssertEqual(processor.seeds, [source.grainSeed, source.grainSeed])
+        XCTAssertEqual(processor.savedAssetIDs.count, 1)
+        XCTAssertEqual(processor.preparedIDs, [source.id])
+        XCTAssertEqual(processor.seeds, [source.grainSeed])
         XCTAssertEqual(processor.maximumConcurrentJobs, 1)
+        XCTAssertTrue(coordinator.jobs.isEmpty)
         XCTAssertEqual(coordinator.lastEvent, "已存入相册")
+    }
+
+    func testInterruptAfterPhotosWriteBlocksRetryUntilOldProcessSettlesAndKeepsSingleAsset() async throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        let processor = ProcessingSpy(holdFirstAtStage: .photos)
+        let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
+                                            memory: MemoryPolicySpy(allowed: true))
+        let source = try makeSources(count: 1, inboxRoot: inbox)[0]
+        try coordinator.enqueue(source)
+        await processor.waitUntilStarted()
+        await processor.waitUntilFirstPhotosSave()
+        await processor.waitUntilFirstHold()
+
+        coordinator.interrupt()
+        XCTAssertThrowsError(try coordinator.retry(source.id)) { error in
+            XCTAssertTrue(String(describing: error).contains("上次处理尚未结束"))
+        }
+        XCTAssertEqual(coordinator.jobs.first?.attempt, 0)
+        coordinator.resume(cameraIsLive: true)
+        processor.releaseFirst()
+        await coordinator.drainForTesting()
+
+        XCTAssertEqual(processor.savedAssetIDs.count, 1)
+        XCTAssertEqual(processor.preparedIDs, [source.id])
+        XCTAssertEqual(processor.seeds, [source.grainSeed])
+        XCTAssertTrue(coordinator.jobs.isEmpty)
+    }
+
+    func testInterruptWhileSavingBlocksDiscardUntilOldProcessSettlesAndKeepsSingleAsset() async throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        let processor = ProcessingSpy(holdFirstAtStage: .photos)
+        let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
+                                            memory: MemoryPolicySpy(allowed: true))
+        let source = try makeSources(count: 1, inboxRoot: inbox)[0]
+        try coordinator.enqueue(source)
+        await processor.waitUntilStarted()
+        await processor.waitUntilFirstPhotosSave()
+        await processor.waitUntilFirstHold()
+
+        coordinator.interrupt()
+        XCTAssertThrowsError(try coordinator.discard(source.id)) { error in
+            XCTAssertTrue(String(describing: error).contains("上次处理尚未结束"))
+        }
+        XCTAssertNotNil(coordinator.jobs.first)
+        coordinator.resume(cameraIsLive: true)
+        processor.releaseFirst()
+        await coordinator.drainForTesting()
+
+        XCTAssertEqual(processor.savedAssetIDs.count, 1)
+        XCTAssertEqual(processor.preparedIDs, [source.id])
+        XCTAssertEqual(processor.seeds, [source.grainSeed])
+        XCTAssertTrue(coordinator.jobs.isEmpty)
+    }
+
+    func testDeleteFailureAfterSavedDoesNotOfferRetryAndDefersCleanup() async throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        var failCleanup = true
+        let store = JobStore(root: root, removeItem: { url in
+            if failCleanup { throw CaptureError.failed("injected cleanup failure") }
+            try FileManager.default.removeItem(at: url)
+        })
+        let processor = ProcessingSpy()
+        let coordinator = RenderCoordinator(store: store, processor: processor,
+                                            memory: MemoryPolicySpy(allowed: true))
+        let source = try makeSources(count: 1, inboxRoot: inbox)[0]
+        try coordinator.enqueue(source)
+        await coordinator.drainForTesting()
+
+        XCTAssertEqual(processor.savedAssetIDs.count, 1)
+        XCTAssertTrue(coordinator.jobs.isEmpty)
+        XCTAssertTrue(coordinator.lastEvent?.contains("已存入相册") == true)
+        XCTAssertTrue(coordinator.lastEvent?.contains("清理失败") == true)
+        XCTAssertTrue(coordinator.lastEvent?.contains("下次启动") == true)
+        let folder = root.appendingPathComponent(source.id.uuidString, isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+
+        try coordinator.retry(source.id)
+        await coordinator.drainForTesting()
+        XCTAssertEqual(processor.savedAssetIDs.count, 1)
+
+        failCleanup = false
+        XCTAssertEqual(try store.loadRecovered(), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertEqual(processor.savedAssetIDs.count, 1)
     }
 
     func testPhotosFailureDoesNotAutomaticallyRetry() async throws {

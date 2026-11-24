@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import OSLog
+import UIKit
 
 @Observable
 @MainActor
@@ -12,7 +13,12 @@ final class RenderCoordinator {
     private let store: JobStore
     private let processor: CaptureProcessing
     private let memory: CaptureMemoryBudgeting
+    private struct ActiveOperation: Equatable {
+        let id: UUID
+        let attempt: Int
+    }
     private var pumpTask: Task<Void, Never>?
+    private var activeOperation: ActiveOperation?
     private var pumpHasStarted = false
     private var isForeground = true
     private var cameraLive = true
@@ -39,9 +45,15 @@ final class RenderCoordinator {
         pump()
     }
 
+    private func requireSettled(_ id: UUID) throws {
+        guard activeOperation?.id == id else { return }
+        throw CaptureError.failed("上次处理尚未结束；为避免重复保存，请稍候再重试或移除")
+    }
+
     func retry(_ id: UUID) throws {
         guard let index = jobs.firstIndex(where: { $0.id == id }),
               jobs[index].state == .failed || jobs[index].state == .needsRetry else { return }
+        try requireSettled(id)
         persistenceSuspended = false
         jobs[index].state = .queued
         jobs[index].failureMessage = nil
@@ -55,6 +67,7 @@ final class RenderCoordinator {
     func discard(_ id: UUID) throws {
         guard let index = jobs.firstIndex(where: { $0.id == id }),
               jobs[index].state != .running && jobs[index].state != .saving else { return }
+        try requireSettled(id)
         try store.delete(jobs[index])
         jobs.remove(at: index)
     }
@@ -118,9 +131,12 @@ final class RenderCoordinator {
         jobs[index].failureMessage = nil
         guard persistAfterMutation(index) == nil else { return }
         let job = jobs[index]
+        let operation = ActiveOperation(id: job.id, attempt: job.attempt)
+        activeOperation = operation
         pumpTask = Task { [weak self] in
             guard let self else { return }
             defer {
+                if self.activeOperation == operation { self.activeOperation = nil }
                 self.pumpTask = nil
                 self.pump()
             }
@@ -137,11 +153,16 @@ final class RenderCoordinator {
                 }) else { return }
                 let saved = try self.store.markSaved(self.jobs[completedCurrent], asset: result.assetLocalIdentifier)
                 self.jobs[completedCurrent] = saved
-                try self.store.delete(saved)
-                self.jobs.remove(at: completedCurrent)
                 self.lastEvent = "已存入相册"
-                os_log("capture=%{public}@ elapsed_ms=%{public}.3f peak=%{public}llu engine=%{public}llu",
-                       log: .default, type: .info, job.id.uuidString,
+                do {
+                    try self.store.delete(saved)
+                } catch {
+                    self.lastEvent = "已存入相册；临时文件清理失败，将在下次启动重试：\(error)"
+                }
+                self.jobs.remove(at: completedCurrent)
+                os_log("capture=%{public}@ width=%{public}d height=%{public}d model=%{public}@ system=%{public}@ elapsed_ms=%{public}.3f peak=%{public}llu engine=%{public}llu",
+                       log: .default, type: .info, job.id.uuidString, job.source.width, job.source.height,
+                       UIDevice.current.model, UIDevice.current.systemVersion,
                        result.metrics.engineMilliseconds, result.metrics.peakFootprint, result.metrics.engineHeldBytes)
             } catch {
                 guard let current = self.jobs.firstIndex(where: {

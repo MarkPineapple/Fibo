@@ -1,8 +1,18 @@
+import AVFoundation
 import ImageIO
+import UIKit
 import XCTest
 @testable import FilmCamera
 
 final class CapturedSourceTests: XCTestCase {
+    func testInterfaceOrientationMappingCoversCaptureAndRejectsUnknown() {
+        XCTAssertEqual(CaptureOrientation.videoOrientation(for: .portrait), .portrait)
+        XCTAssertEqual(CaptureOrientation.videoOrientation(for: .landscapeLeft), .landscapeLeft)
+        XCTAssertEqual(CaptureOrientation.videoOrientation(for: .landscapeRight), .landscapeRight)
+        XCTAssertEqual(CaptureOrientation.videoOrientation(for: .portraitUpsideDown), .portraitUpsideDown)
+        XCTAssertNil(CaptureOrientation.videoOrientation(for: .unknown))
+    }
+
     func testInboxPersistsImmutableCaptureSnapshot() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

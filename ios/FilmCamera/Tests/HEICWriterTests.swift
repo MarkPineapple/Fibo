@@ -11,6 +11,15 @@ final class HEICWriterTests: XCTestCase {
         let image = try FixtureImages.displayP3Image12MP()
         let output = source.deletingLastPathComponent().appendingPathComponent("final.heic")
         defer { try? FileManager.default.removeItem(at: source.deletingLastPathComponent()) }
+        let sourceFile = try XCTUnwrap(CGImageSourceCreateWithURL(source as CFURL, nil))
+        let sourceProperties = try XCTUnwrap(
+            CGImageSourceCopyPropertiesAtIndex(sourceFile, 0, nil) as? [CFString: Any])
+        XCTAssertEqual((sourceProperties[kCGImagePropertyOrientation] as? NSNumber)?.intValue, 6)
+        let sourceEXIF = try XCTUnwrap(sourceProperties[kCGImagePropertyExifDictionary] as? [CFString: Any])
+        let sourceMakerNote = try XCTUnwrap(sourceEXIF[kCGImagePropertyExifMakerNote] as? Data)
+        XCTAssertFalse(sourceMakerNote.isEmpty)
+        let sourceTIFF = try XCTUnwrap(sourceProperties[kCGImagePropertyTIFFDictionary] as? [CFString: Any])
+        XCTAssertEqual((sourceTIFF[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue, 6)
 
         try HEICWriter.write(image, source: source, to: output)
 
@@ -35,6 +44,20 @@ final class HEICWriterTests: XCTestCase {
         XCTAssertEqual(decoded.alphaInfo, .noneSkipLast)
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: output.deletingLastPathComponent().path)
         XCTAssertFalse(leftovers.contains { $0.contains(".partial-") })
+    }
+
+    func testMissingSourceMetadataFailsWithoutCreatingOutput() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let source = folder.appendingPathComponent("missing.heic")
+        let output = folder.appendingPathComponent("final.heic")
+        let image = try FixtureImages.displayP3Image12MP()
+
+        XCTAssertThrowsError(try HEICWriter.write(image, source: source, to: output)) { error in
+            XCTAssertEqual(error as? CaptureError, .failed("无法读取原始照片元数据"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
     }
 
     func testRejectsNonDisplayP3InputWithoutReplacingExistingOutput() throws {
