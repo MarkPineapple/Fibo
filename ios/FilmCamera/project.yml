@@ -13,6 +13,9 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: Resources
+        type: folder
+        buildPhase: resources
       - path: ../build/engine-iphoneos/EngineResources
         type: folder
         buildPhase: resources
@@ -37,6 +40,9 @@ targets:
     platform: iOS
     sources:
       - path: Tests
+      - path: Resources
+        type: folder
+        buildPhase: resources
       - path: ../build/engine-iphoneos/EngineResources
         type: folder
         buildPhase: resources

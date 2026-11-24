@@ -1993,3 +1993,30 @@ though with this the blurred edge between canvas and film edge would need extra 
 - Check: `engine/tests/overscan_checks.py` (EDR under a film edge: the rebate and a hole the print without EDR, the
   gate's middle EDR's to the bit, the mix monotone across the gate's edge; byte identity without a film edge and with
   EDR off), on 135, 120 + `ks65`, 645, Super 8 and 16 mm.
+
+## 26. `lut_mode` — open-only pointwise LUT bake mode (2026-11-24)
+
+`lut_mode` is a top-level key in the params-delta JSON passed to `spk_open` or
+`spk_open_device`. Its default is `false`, and it accepts only a JSON boolean:
+strings, numbers and `null` are refused with an error naming `lut_mode`. Like
+`product_defaults`, it is removed before `validate_delta`. It is **not** a
+material parameter, a `params_schema` field, a live-mutable setting, a tier or
+a new render entry point; `spk_set_params` therefore refuses it.
+
+At open, `true` sets the existing `Params.debug.lut_mode` after applying the
+ordinary delta and product defaults, but **before `digest()`**. The resulting
+overrides are digest's existing semantics, not a second override list in the
+open parser: automatic exposure is off and EV is zero; spatial and stochastic
+effects are deactivated; print exposure is 1; halation boost and scanner white
+/ black correction are off. In particular, spatial deactivation zeroes DIR
+diffusion and blur radii rather than relying only on the grain, halation and
+glare switches. Digest does not independently rewrite
+`grain_sublayers_active`: `grain_active = false` and stochastic deactivation
+are what disable grain. A stock rebuild through `spk_set_params` restores the
+session's debug flag before its fresh digest, so a rebuild cannot silently
+reactivate those effects. Omitting `lut_mode` and explicitly passing `false`
+both preserve the existing render path.
+
+This key is for the controlled macOS LUT authoring tool only. It does not bake
+or install an asset by itself, and a phone must not open sessions or call the
+engine per preview frame.

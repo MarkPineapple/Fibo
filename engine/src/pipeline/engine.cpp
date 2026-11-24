@@ -162,6 +162,7 @@ uint32_t next_id() {
 /// put `parity_schema` in the position of reporting a divergence from the
 /// Python oracle that is not one.
 constexpr const char* kProductDefaultsKey = "product_defaults";
+constexpr const char* kLutModeKey = "lut_mode";
 
 /// What "the product's defaults" means, in one place both `spk_open` and
 /// `spk_set_params`'s stock rebuild call.
@@ -213,6 +214,8 @@ struct spk_session {
     // frontend to do, would have silently restored the reference's
     // compensation and changed every print's brightness with nothing failing.
     bool product_defaults = false;
+    // Open-only, like product_defaults: no schema row, no live mutation.
+    bool lut_mode = false;
 
     // Per tier: the downscaled source, the cached negative, and the result.
     struct TierState {
@@ -894,27 +897,37 @@ spk_session* open_frame(spk_engine* engine, const FrameIn& frame, const char* pa
 
     Json delta = Json::object();
     bool product_defaults = false;
+    bool lut_mode = false;
     if (params_delta_json && *params_delta_json) {
         std::string parse_error;
         if (!Json::parse(params_delta_json, delta, parse_error)) {
             g_error = "params_delta: " + parse_error;
             return nullptr;
         }
-        // Taken out before validation, because it is not a render parameter
-        // and must not become one: it selects a *set of defaults*, it has no
-        // schema row, no layer and no range, and `params_schema` stays the 41
-        // fields the wire has always had (which is what `parity_schema`
-        // checks, field for field, against the Python oracle).
-        if (delta.has(kProductDefaultsKey)) {
-            const Json& value = delta.at(kProductDefaultsKey);
-            if (!value.is_bool()) {
-                g_error = std::string(kProductDefaultsKey) + " must be a boolean";
+        // Open-only switches come out before validation. They select how the
+        // session is set up; neither is a render parameter or a schema row.
+        // Keep non-object deltas intact so validate_delta still refuses them.
+        if (delta.is_object()) {
+            auto take_open_bool = [](const Json& object, const char* key, bool& value) -> bool {
+                if (!object.has(key)) return true;
+                const Json& item = object.at(key);
+                if (!item.is_bool()) {
+                    g_error = std::string(key) + " must be a boolean";
+                    return false;
+                }
+                value = item.as_bool();
+                return true;
+            };
+            if (!take_open_bool(delta, kProductDefaultsKey, product_defaults) ||
+                !take_open_bool(delta, kLutModeKey, lut_mode)) {
                 return nullptr;
             }
-            product_defaults = value.as_bool();
             Json rest = Json::object();
-            for (const auto& kv : delta.fields())
-                if (kv.first != kProductDefaultsKey) rest.set(kv.first, kv.second);
+            for (const auto& kv : delta.fields()) {
+                if (kv.first != kProductDefaultsKey && kv.first != kLutModeKey) {
+                    rest.set(kv.first, kv.second);
+                }
+            }
             delta = std::move(rest);
         }
         std::string message, param;
@@ -933,6 +946,7 @@ spk_session* open_frame(spk_engine* engine, const FrameIn& frame, const char* pa
     if (!init_params(engine->resources_dir, film, print, engine->neutral_filters,
                      session->params, error)) { g_error = error; return nullptr; }
     session->product_defaults = product_defaults;
+    session->lut_mode = lut_mode;
     // The project convention, applied before the delta so an explicit
     // `output_color_space` still wins: ProPhoto RGB in, **ProPhoto RGB out**.
     //
@@ -954,6 +968,7 @@ spk_session* open_frame(spk_engine* engine, const FrameIn& frame, const char* pa
     // "the product defaults win" is the rule, and it should be the rule in
     // both places rather than an accident of ordering in one.
     apply_product_defaults(session->params, session->product_defaults);
+    session->params.debug.lut_mode = session->lut_mode;
     session->params.settings.working_precision = "float32";
     if (!digest(session->params, engine->neutral_filters, error)) { g_error = error; return nullptr; }
 
@@ -2150,6 +2165,7 @@ spk_status spk_set_params(spk_session* session, const char* params_delta_json, c
         // and the product's defaults are not in `carry` because they have no
         // schema row to be read back through.
         apply_product_defaults(fresh, session->product_defaults);
+        fresh.debug.lut_mode = session->lut_mode;
         if (!digest(fresh, engine->neutral_filters, error)) { g_error = error; return SPK_ERR_USER; }
         session->params = fresh;
     } else {

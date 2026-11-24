@@ -1,10 +1,44 @@
 #!/usr/bin/env python3
+import json
 import re
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]
 ROOT = HERE.parents[1]
+RECIPE = HERE / "Resources/Recipes/original.daylight_250d.json"
+
+# A test oracle, not a production fallback. The app must read these values from
+# RECIPE; keeping the expected full wire here makes any source drift explicit.
+EXPECTED_WIRE = {
+    "product_defaults": True,
+    "film_stock": "kodak_vision3_250d",
+    "print_stock": "kodak_2383",
+    "film_format_mm": 36.0,
+    "input_color_space": "ProPhoto RGB",
+    "input_cctf_decoding": False,
+    "output_color_space": "ProPhoto RGB",
+    "output_cctf_encoding": True,
+    "auto_exposure": True,
+    "auto_exposure_method": "balanced",
+    "exposure_compensation_ev": 0.0,
+    "grain_active": True,
+    "grain_sublayers_active": True,
+    "grain_amount": 1.0,
+    "grain_seed": 1,
+    "halation_active": True,
+    "halation_amount": 1.0,
+    "halation_scatter_amount": 1.0,
+    "antihalation_removed": False,
+    "glare_active": True,
+    "glare_amount": 1.0,
+    "print_exposure": 1.0,
+    "filter_shift_scale": 40.0,
+    "preflash_exposure": 0.0,
+    "scan_film": False,
+    "extended_dynamic_range": False,
+}
+
 
 class SourceContractTests(unittest.TestCase):
     def test_project_identity_permissions_and_engine_link(self):
@@ -20,19 +54,68 @@ class SourceContractTests(unittest.TestCase):
         ]:
             self.assertIn(token, text)
         self.assertNotRegex(text, r"(?m)^[ \t]*INFOPLIST_FILE:")
+        self.assertEqual(2, text.count("- path: Resources\n"),
+                         "app and test targets must both carry the canonical recipe")
 
-    def test_wire_uses_real_fields(self):
+    def test_canonical_recipe_is_the_serialized_source_bytes(self):
+        self.assertTrue(RECIPE.is_file(), f"missing canonical recipe: {RECIPE}")
+        raw = RECIPE.read_bytes()
+        recipe = json.loads(raw.decode("utf-8"))
+        canonical = (json.dumps(recipe, sort_keys=True, separators=(",", ":"),
+                                ensure_ascii=False) + "\n").encode("utf-8")
+        self.assertEqual(canonical, raw)
+        self.assertEqual("original.daylight_250d", recipe["id"])
+        self.assertEqual(1, recipe["schema_version"])
+        self.assertEqual(1, recipe["revision"])
+        self.assertEqual(33, recipe["preview"]["lut_size"])
+
+    def test_wire_uses_real_fields_and_preserves_every_default(self):
         params = (ROOT / "engine/src/core/params.cpp").read_text(encoding="utf-8")
         known = set(re.findall(r'^\s*\{"([a-z0-9_]+)"', params, re.M))
+        self.assertTrue(RECIPE.is_file(), f"missing canonical recipe: {RECIPE}")
+        recipe = json.loads(RECIPE.read_text(encoding="utf-8"))
+        wire = recipe["wire"]
+        self.assertEqual(EXPECTED_WIRE, wire)
+        used = set(wire)
+        self.assertEqual({"product_defaults"}, used - known)
+        self.assertNotIn("lut_mode", known)
+        self.assertNotIn("lut_mode", wire)
+
+    def test_swift_has_no_wire_fallback_or_lut_mode_injection(self):
         recipe = (HERE / "Sources/Recipe/Daylight250D.swift").read_text(encoding="utf-8")
-        used = set(re.findall(r'"([a-z0-9_]+)"\s*:', recipe))
-        self.assertTrue(used)
-        self.assertEqual(set(), used - known - {"product_defaults"})
-        for name in ["film_stock", "print_stock", "auto_exposure",
-                     "auto_exposure_method", "exposure_compensation_ev",
-                     "grain_active", "grain_sublayers_active", "halation_active",
-                     "glare_active", "grain_seed", "input_cctf_decoding"]:
-            self.assertIn(name, used)
+        self.assertIn("RecipeError.invalidResource", recipe)
+        self.assertIn('root["id"] as? String == id', recipe)
+        self.assertIn('root["wire"] as? [String: Any]', recipe)
+        self.assertNotRegex(recipe, r"let wire: \[String: Any\] = \[")
+        self.assertNotIn('"lut_mode"', recipe)
+
+    def test_open_only_lut_mode_source_contract(self):
+        engine = (ROOT / "engine/src/pipeline/engine.cpp").read_text(encoding="utf-8")
+        self.assertIn('constexpr const char* kLutModeKey = "lut_mode";', engine)
+        open_start = engine.index("spk_session* open_frame")
+        open_end = engine.index("spk_session* spk_open(", open_start)
+        opened = engine[open_start:open_end]
+        self.assertIn("bool lut_mode = false;", opened)
+        self.assertIn("take_open_bool(delta, kLutModeKey, lut_mode)", opened)
+        self.assertLess(opened.index("take_open_bool(delta, kLutModeKey, lut_mode)"),
+                        opened.index("validate_delta(delta"))
+        self.assertIn("session->lut_mode = lut_mode;", opened)
+        enable = "session->params.debug.lut_mode = session->lut_mode;"
+        self.assertIn(enable, opened)
+        self.assertLess(opened.index(enable), opened.index("digest(session->params"))
+
+        set_start = engine.index("spk_status spk_set_params")
+        set_end = engine.index("spk_status spk_get_params", set_start)
+        set_params = engine[set_start:set_end]
+        rebuild = "fresh.debug.lut_mode = session->lut_mode;"
+        self.assertIn(rebuild, set_params)
+        self.assertLess(set_params.index(rebuild), set_params.index("digest(fresh"))
+        self.assertNotIn("kLutModeKey", set_params)
+
+        spec = (ROOT / "API-SPEC-callable-render-service.md").read_text(encoding="utf-8")
+        self.assertRegex(spec, r"(?m)^## 26\. .*lut_mode")
+        self.assertIn("open-only", spec)
+        self.assertIn("stock rebuild", spec)
 
     def test_settings_normalize_non_finite_exposure_before_persistence(self):
         text = (HERE / "Sources/Model/CaptureSettings.swift").read_text(encoding="utf-8")
@@ -51,6 +134,7 @@ class SourceContractTests(unittest.TestCase):
         for forbidden in ["CVMetalTextureCache", "CIRAWFilter", "isProRAWEnabled", "captureVideo"]:
             self.assertNotIn(forbidden, sources)
         self.assertNotIn("SpektraLab", (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
