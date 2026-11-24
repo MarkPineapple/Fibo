@@ -90,12 +90,13 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         lock.lock()
         active += 1
         maximum = max(maximum, active)
+        let isFirstProcess = recordedSeeds.isEmpty
         recordedSeeds.append(source.grainSeed)
         let failure = nextError
         nextError = nil
         let wasPrepared = preparedOperations.contains(operation)
         let wasCancelled = cancelledOperations.contains(operation)
-        let shouldHold = (holdUntilCancel || holdFirstUntilRelease) && maximum == 1
+        let shouldHold = (holdUntilCancel || holdFirstUntilRelease) && isFirstProcess
         let observer = startObserver
         startObserver = nil
         lock.unlock()
