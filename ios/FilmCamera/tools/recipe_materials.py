@@ -37,8 +37,13 @@ def _git(repo: Path, arguments: list[str]) -> bytes:
 
 def stage_resources(repo: Path, revision: str, output: Path) -> int:
     """Reproduce the iOS resource overlay without reading worktree file bytes."""
-    repo = Path(repo)
-    output = Path(output)
+    repo = Path(repo).resolve()
+    output = Path(output).resolve()
+    for source_root in (BASE_ROOT, PRODUCT_ROOT):
+        resolved_source = (repo / source_root).resolve()
+        if output == resolved_source or resolved_source in output.parents:
+            raise ValueError(
+                f"staging output resolves to a material source root or its descendant: {output}")
     dirty = _git(repo, [
         "status", "--porcelain", "-z", "--", BASE_ROOT, PRODUCT_ROOT,
     ])
@@ -156,13 +161,18 @@ def _required_materials(catalog_path: Path, resources: _ResourceReader) -> set[s
         entries_by_pair = index["pairs"]
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
         raise ValueError(f"invalid minilab index: {exc}") from exc
+    if not isinstance(entries_by_pair, dict):
+        raise ValueError("invalid minilab index: pairs must be an object")
     for film, paper in pairs:
         spaces = entries_by_pair.get(f"{film}|{paper}")
         if spaces is None:
             continue
         if not isinstance(spaces, dict):
             raise ValueError(f"invalid minilab pair: {film}|{paper}")
-        for entry in spaces.values():
+        for color_space, entry in spaces.items():
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    f"invalid minilab entry: {film}|{paper} {color_space} must be an object")
             name = entry.get("file")
             _validate_relative_path(name)
             if PurePosixPath(name).name != name:

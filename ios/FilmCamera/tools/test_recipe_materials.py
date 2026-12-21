@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -121,6 +122,39 @@ class MaterialLockTests(unittest.TestCase):
                     materials.check_lock(CATALOG, self.lock, [self.resources])
 
 
+    def invalid_minilab_indexes(self):
+        pair = "kodak_portra_400|kodak_portra_endura"
+        return [
+            ("pairs", {"version": 1, "pairs": []}),
+            ("entry", {"version": 1, "pairs": {pair: {"sRGB": []}}}),
+        ]
+
+    def test_non_object_minilab_structures_raise_value_error(self):
+        index_path = self.resources / "minilab/index.json"
+        original = index_path.read_bytes()
+        for label, index in self.invalid_minilab_indexes():
+            with self.subTest(invalid=label):
+                index_path.write_bytes(canonical_bytes(index))
+                with self.assertRaisesRegex(ValueError, "invalid minilab"):
+                    materials.build_lock(CATALOG, [self.resources])
+        index_path.write_bytes(original)
+
+    def test_cli_non_object_minilab_structures_do_not_traceback(self):
+        index_path = self.resources / "minilab/index.json"
+        original = index_path.read_bytes()
+        for label, index in self.invalid_minilab_indexes():
+            with self.subTest(invalid=label):
+                index_path.write_bytes(canonical_bytes(index))
+                result = run_cli(
+                    "check-lock", "--catalog", CATALOG, "--lock", self.lock,
+                    "--resources", self.resources,
+                )
+                self.assertEqual(1, result.returncode)
+                self.assertNotIn(b"Traceback", result.stderr)
+                self.assertIn(b"invalid minilab", result.stderr)
+        index_path.write_bytes(original)
+
+
 class GitStagingTests(unittest.TestCase):
     def init_repo(self, root: Path) -> None:
         subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -180,6 +214,74 @@ class GitStagingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "uncommitted"):
                 materials.stage_resources(repo, "HEAD", Path(temporary) / "staged")
             self.assertEqual(b"uncommitted\n", source.read_bytes())
+
+    def make_clean_source_repo(self, repo: Path) -> bytes:
+        source = repo / "engine/resources/profiles/example.json"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'{"source":"base"}\n')
+        (repo / materials.PRODUCT_ROOT).mkdir(parents=True)
+        self.init_repo(repo)
+        self.commit_all(repo)
+        return source.read_bytes()
+
+    def make_directory_alias(self, link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                raise
+            result = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if result.returncode:
+                self.fail("cannot create directory alias: " +
+                          result.stderr.decode("utf-8", "replace"))
+
+    def test_stage_rejects_output_at_or_below_either_source_root(self):
+        for source_root in (materials.BASE_ROOT, materials.PRODUCT_ROOT):
+            for descendant in (False, True):
+                with self.subTest(source_root=source_root, descendant=descendant):
+                    with tempfile.TemporaryDirectory() as temporary:
+                        repo = Path(temporary) / "repo"
+                        original = self.make_clean_source_repo(repo)
+                        output = repo / source_root
+                        if descendant:
+                            output = output / "new/nested/staging"
+                        with self.assertRaisesRegex(ValueError, "source"):
+                            materials.stage_resources(repo, "HEAD", output)
+                        self.assertEqual(original,
+                                         (repo / "engine/resources/profiles/example.json").read_bytes())
+                        if descendant:
+                            self.assertFalse(output.exists())
+
+    def test_stage_rejects_symlinked_output_at_or_below_source_root(self):
+        for source_root in (materials.BASE_ROOT, materials.PRODUCT_ROOT):
+            for descendant in (False, True):
+                with self.subTest(source_root=source_root, descendant=descendant):
+                    with tempfile.TemporaryDirectory() as temporary:
+                        repo = Path(temporary) / "repo"
+                        original = self.make_clean_source_repo(repo)
+                        alias = Path(temporary) / "source-alias"
+                        self.make_directory_alias(alias, repo / source_root)
+                        output = alias / "new-staging" if descendant else alias
+                        with self.assertRaisesRegex(ValueError, "source"):
+                            materials.stage_resources(repo, "HEAD", output)
+                        self.assertEqual(original,
+                                         (repo / "engine/resources/profiles/example.json").read_bytes())
+                        if descendant:
+                            self.assertFalse((repo / source_root / "new-staging").exists())
+
+    def test_stage_allows_normal_ios_build_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary) / "repo"
+            self.make_clean_source_repo(repo)
+            output = repo / "ios/build/recipe-EngineResources"
+            self.assertEqual(1, materials.stage_resources(repo, "HEAD", output))
+            self.assertEqual(b'{"source":"base"}\n',
+                             (output / "profiles/example.json").read_bytes())
 
     def test_real_cli_stages_git_bytes_and_writes_and_checks_real_lock(self):
         with tempfile.TemporaryDirectory() as temporary:
