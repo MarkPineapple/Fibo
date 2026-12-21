@@ -12,7 +12,7 @@ enum TestWaitError: Error, CustomStringConvertible {
     }
 }
 
-private final class TestTimeoutState<Value>: @unchecked Sendable {
+final class TestTimeoutState<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Value, Error>?
     private var result: Result<Value, Error>?
@@ -56,11 +56,24 @@ private final class TestTimeoutState<Value>: @unchecked Sendable {
                 self.result = nil
                 lock.unlock()
                 continuation.resume(with: result)
+            } else if Task.isCancelled {
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
             } else {
                 self.continuation = continuation
                 lock.unlock()
             }
         }
+    }
+
+    func hasWaiterForTesting() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return continuation != nil
+    }
+
+    func cancelAllWaitersForPreCancellationTest() {
+        complete(with: .failure(CancellationError()))
     }
 }
 
@@ -187,11 +200,14 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         }
     }
 
-    private func awaitStart() async throws {
+    func awaitStart() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if maximum > 0 {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if maximum > 0 {
                     lock.unlock()
                     continuation.resume()
                 } else {
@@ -218,11 +234,14 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         }
     }
 
-    private func awaitHoldObserver() async throws {
+    func awaitHoldObserver() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if holdCount > 0 {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if holdCount > 0 {
                     lock.unlock()
                     continuation.resume()
                 } else {
@@ -249,11 +268,14 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         }
     }
 
-    private func awaitPhotosSave() async throws {
+    func awaitPhotosSave() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if !recordedAssetIDs.isEmpty {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if !recordedAssetIDs.isEmpty {
                     lock.unlock()
                     continuation.resume()
                 } else {
@@ -280,11 +302,14 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         }
     }
 
-    private func awaitCancellation() async throws {
+    func awaitCancellation() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if cancelCount > 0 {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if cancelCount > 0 {
                     lock.unlock()
                     continuation.resume()
                 } else {
@@ -319,17 +344,23 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         }
     }
 
-    private func awaitHold(startObserver: CheckedContinuation<Void, Error>?) async throws {
+    func awaitHold(startObserver: CheckedContinuation<Void, Error>?) async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                waiting = continuation
-                holdCount += 1
-                let observer = holdObserver
-                holdObserver = nil
-                lock.unlock()
-                startObserver?.resume()
-                observer?.resume()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    startObserver?.resume()
+                } else {
+                    waiting = continuation
+                    holdCount += 1
+                    let observer = holdObserver
+                    holdObserver = nil
+                    lock.unlock()
+                    startObserver?.resume()
+                    observer?.resume()
+                }
             }
         }, onCancel: {
             self.cancelHold()
@@ -342,6 +373,27 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         waiting = nil
         lock.unlock()
         continuation?.resume(throwing: CancellationError())
+    }
+
+    func hasWaitersForTesting() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiting != nil || startObserver != nil || holdObserver != nil
+            || photosObserver != nil || cancelObserver != nil
+    }
+
+    func cancelAllWaitersForPreCancellationTest() {
+        lock.lock()
+        let continuations = [waiting, startObserver, holdObserver, photosObserver, cancelObserver]
+        waiting = nil
+        startObserver = nil
+        holdObserver = nil
+        photosObserver = nil
+        cancelObserver = nil
+        lock.unlock()
+        for continuation in continuations {
+            continuation?.resume(throwing: CancellationError())
+        }
     }
 
     func process(_ source: CapturedSource, operation: UUID) async throws -> ProcessedCapture {

@@ -4,6 +4,33 @@ import SwiftUI
 import XCTest
 @testable import FilmCamera
 
+private final class PreCancellationGate: @unchecked Sendable {
+    let entered: XCTestExpectation
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    init(label: String) {
+        entered = XCTestExpectation(description: "\(label) gate entered")
+    }
+
+    func suspend() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            self.continuation = continuation
+            lock.unlock()
+            entered.fulfill()
+        }
+    }
+
+    func release() {
+        lock.lock()
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
+    }
+}
+
 private final class AssemblyGate: @unchecked Sendable {
     private let lock = NSLock()
     private var released = false
@@ -15,11 +42,14 @@ private final class AssemblyGate: @unchecked Sendable {
         }
     }
 
-    private func awaitRelease() async throws {
+    func awaitRelease() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if released {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if released {
                     lock.unlock()
                     continuation.resume()
                 } else {
@@ -47,6 +77,12 @@ private final class AssemblyGate: @unchecked Sendable {
         waiting = nil
         lock.unlock()
         continuation?.resume()
+    }
+
+    func hasWaiterForTesting() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiting != nil
     }
 }
 
@@ -96,11 +132,14 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         }
     }
 
-    private func awaitStartCall() async throws {
+    func awaitStartCall() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if starts > 0 {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if starts > 0 {
                     lock.unlock()
                     continuation.resume()
                 } else {
@@ -136,11 +175,14 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         }
     }
 
-    private func awaitCaptureCall() async throws {
+    func awaitCaptureCall() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if captures > 0 {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if captures > 0 {
                     lock.unlock()
                     continuation.resume()
                 } else {
@@ -189,11 +231,14 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         }
     }
 
-    private func awaitStartRelease() async throws {
+    func awaitStartRelease() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if startReleased {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if startReleased {
                     lock.unlock()
                     continuation.resume()
                 } else {
@@ -251,11 +296,14 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         }
     }
 
-    private func awaitCaptureRelease() async throws {
+    func awaitCaptureRelease() async throws {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                if captureReleased {
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if captureReleased {
                     lock.unlock()
                     continuation.resume()
                 } else {
@@ -274,6 +322,26 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         captureWaiting = nil
         lock.unlock()
         continuation?.resume(throwing: CancellationError())
+    }
+
+    func hasWaitersForTesting() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return startWaiting != nil || startObserver != nil
+            || captureWaiting != nil || captureObserver != nil
+    }
+
+    func cancelAllWaitersForPreCancellationTest() {
+        lock.lock()
+        let continuations = [startWaiting, startObserver, captureWaiting, captureObserver]
+        startWaiting = nil
+        startObserver = nil
+        captureWaiting = nil
+        captureObserver = nil
+        lock.unlock()
+        for continuation in continuations {
+            continuation?.resume(throwing: CancellationError())
+        }
     }
 }
 
@@ -319,12 +387,14 @@ private actor SelectionPreviewAssetPreparer: PreviewAssetPreparing {
         }
     }
 
-    private func awaitLoadCount(_ target: Int) async throws {
+    func awaitLoadCount(_ target: Int) async throws {
         if loads.count >= target { return }
         let id = UUID()
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
-                if loads.count >= target {
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else if loads.count >= target {
                     continuation.resume()
                 } else {
                     waiters.append((id: id, target: target, continuation: continuation))
@@ -348,6 +418,18 @@ private actor SelectionPreviewAssetPreparer: PreviewAssetPreparing {
     func recordedLoads() -> [SelectionPreviewLoad] {
         loads
     }
+
+    func hasWaitersForTesting() -> Bool {
+        !waiters.isEmpty
+    }
+
+    func cancelAllWaitersForPreCancellationTest() {
+        let continuations = waiters.map(\.continuation)
+        waiters.removeAll()
+        for continuation in continuations {
+            continuation.resume(throwing: CancellationError())
+        }
+    }
 }
 
 @MainActor
@@ -366,6 +448,140 @@ private func makeSettingsStore(
 
 @MainActor
 final class CameraViewModelTests: XCTestCase {
+    private func assertPreCancelledWait(
+        _ label: String,
+        operation: @escaping @Sendable () async throws -> Void,
+        pending: @escaping @Sendable () async -> Bool,
+        cleanup: @escaping @Sendable () async -> Void,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        let gate = PreCancellationGate(label: label)
+        let finished = XCTestExpectation(description: "\(label) finished")
+        let task = Task {
+            defer { finished.fulfill() }
+            do {
+                try await gate.suspend()
+            } catch {
+                guard error is CancellationError else { throw error }
+                try await operation()
+            }
+        }
+        await fulfillment(of: [gate.entered], timeout: 1)
+        task.cancel()
+        gate.release()
+        await fulfillment(of: [finished], timeout: 1)
+        let pendingBeforeCleanup = await pending()
+        XCTAssertFalse(pendingBeforeCleanup, "\(label) retained a waiter", file: file, line: line)
+        await cleanup()
+        do {
+            try await task.value
+            XCTFail("\(label) did not throw CancellationError", file: file, line: line)
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(label) threw \(error)", file: file, line: line)
+        }
+        let pendingAfterCleanup = await pending()
+        XCTAssertFalse(pendingAfterCleanup, "\(label) cleanup retained a waiter", file: file, line: line)
+    }
+
+    func testPreCancelledSupportRegistrationsResumeAndClearStorage() async {
+        let state = TestTimeoutState<Void>()
+        await assertPreCancelledWait(
+            "timeout state",
+            operation: { try await state.wait() },
+            pending: { state.hasWaiterForTesting() },
+            cleanup: { state.cancelAllWaitersForPreCancellationTest() }
+        )
+
+        let startSpy = ProcessingSpy()
+        await assertPreCancelledWait(
+            "processing start",
+            operation: { try await startSpy.awaitStart() },
+            pending: { startSpy.hasWaitersForTesting() },
+            cleanup: { startSpy.cancelAllWaitersForPreCancellationTest() }
+        )
+        let holdObserverSpy = ProcessingSpy()
+        await assertPreCancelledWait(
+            "processing hold observer",
+            operation: { try await holdObserverSpy.awaitHoldObserver() },
+            pending: { holdObserverSpy.hasWaitersForTesting() },
+            cleanup: { holdObserverSpy.cancelAllWaitersForPreCancellationTest() }
+        )
+        let photosSpy = ProcessingSpy()
+        await assertPreCancelledWait(
+            "processing photos",
+            operation: { try await photosSpy.awaitPhotosSave() },
+            pending: { photosSpy.hasWaitersForTesting() },
+            cleanup: { photosSpy.cancelAllWaitersForPreCancellationTest() }
+        )
+        let cancellationSpy = ProcessingSpy()
+        await assertPreCancelledWait(
+            "processing cancellation",
+            operation: { try await cancellationSpy.awaitCancellation() },
+            pending: { cancellationSpy.hasWaitersForTesting() },
+            cleanup: { cancellationSpy.cancelAllWaitersForPreCancellationTest() }
+        )
+        let holdSpy = ProcessingSpy()
+        await assertPreCancelledWait(
+            "processing hold",
+            operation: { try await holdSpy.awaitHold(startObserver: nil) },
+            pending: { holdSpy.hasWaitersForTesting() },
+            cleanup: { holdSpy.cancelAllWaitersForPreCancellationTest() }
+        )
+    }
+
+    func testPreCancelledCameraRegistrationsResumeAndClearStorage() async {
+        let assemblyGate = AssemblyGate()
+        await assertPreCancelledWait(
+            "assembly",
+            operation: { try await assemblyGate.awaitRelease() },
+            pending: { assemblyGate.hasWaiterForTesting() },
+            cleanup: { assemblyGate.release() }
+        )
+
+        let startCallSpy = CameraDrivingSpy()
+        await assertPreCancelledWait(
+            "camera start call",
+            operation: { try await startCallSpy.awaitStartCall() },
+            pending: { startCallSpy.hasWaitersForTesting() },
+            cleanup: { startCallSpy.cancelAllWaitersForPreCancellationTest() }
+        )
+        let captureCallSpy = CameraDrivingSpy()
+        await assertPreCancelledWait(
+            "camera capture call",
+            operation: { try await captureCallSpy.awaitCaptureCall() },
+            pending: { captureCallSpy.hasWaitersForTesting() },
+            cleanup: { captureCallSpy.cancelAllWaitersForPreCancellationTest() }
+        )
+        let startReleaseSpy = CameraDrivingSpy()
+        await assertPreCancelledWait(
+            "camera start release",
+            operation: { try await startReleaseSpy.awaitStartRelease() },
+            pending: { startReleaseSpy.hasWaitersForTesting() },
+            cleanup: { startReleaseSpy.cancelAllWaitersForPreCancellationTest() }
+        )
+        let captureReleaseSpy = CameraDrivingSpy()
+        await assertPreCancelledWait(
+            "camera capture release",
+            operation: { try await captureReleaseSpy.awaitCaptureRelease() },
+            pending: { captureReleaseSpy.hasWaitersForTesting() },
+            cleanup: { captureReleaseSpy.cancelAllWaitersForPreCancellationTest() }
+        )
+    }
+
+    func testPreCancelledActorRegistrationResumesAndClearsStorage() async throws {
+        let suite = "FilmCameraTests.PreCancellation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preparer = SelectionPreviewAssetPreparer(defaults: defaults, selectionKey: "selection")
+        await assertPreCancelledWait(
+            "selection load count",
+            operation: { try await preparer.awaitLoadCount(1) },
+            pending: { await preparer.hasWaitersForTesting() },
+            cleanup: { await preparer.cancelAllWaitersForPreCancellationTest() }
+        )
+    }
+
     func testShutterSnapshotsCurrentSettingsAndBackgroundCancels() async throws {
         let suite = "FilmCameraTests.Settings.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

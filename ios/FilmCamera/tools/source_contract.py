@@ -1256,6 +1256,112 @@ class SourceContractTests(unittest.TestCase):
         )
 
 
+    def test_final_review_pre_cancelled_registration_checks_and_deterministic_tests(self):
+        support = (HERE / "Tests/TestJobSupport.swift").read_text(encoding="utf-8")
+        camera = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+
+        def position(text, token, start=0, label=""):
+            self.assertIn(token, text[start:], label or f"missing source token: {token}")
+            return text.index(token, start)
+
+        def method(text, name):
+            start = position(text, f"func {name}(")
+            return text[start:position(text, "\n    }", start)]
+
+        support_storage = {
+            "wait": "self.continuation = continuation",
+            "awaitStart": "startObserver = continuation",
+            "awaitHoldObserver": "holdObserver = continuation",
+            "awaitPhotosSave": "photosObserver = continuation",
+            "awaitCancellation": "cancelObserver = continuation",
+            "awaitHold": "waiting = continuation",
+        }
+        camera_storage = {
+            "awaitRelease": "waiting = continuation",
+            "awaitStartCall": "startObserver = continuation",
+            "awaitCaptureCall": "captureObserver = continuation",
+            "awaitStartRelease": "startWaiting = continuation",
+            "awaitCaptureRelease": "captureWaiting = continuation",
+        }
+        for text, registrations in [(support, support_storage), (camera, camera_storage)]:
+            for name, storage in registrations.items():
+                with self.subTest(registration=name):
+                    body = method(text, name)
+                    registration = body[position(body, "withCheckedThrowingContinuation"):]
+                    locked = position(registration, "lock.lock()")
+                    cancelled = position(registration, "if Task.isCancelled", locked,
+                                         f"{name} must check cancellation inside its lock")
+                    resumed = position(
+                        registration, "continuation.resume(throwing: CancellationError())", cancelled)
+                    stored = position(registration, storage, resumed)
+                    unlocked = position(registration, "lock.unlock()", cancelled)
+                    self.assertLess(locked, cancelled)
+                    self.assertLess(cancelled, unlocked)
+                    self.assertLess(unlocked, resumed)
+                    self.assertLess(resumed, stored)
+                    if name == "wait":
+                        self.assertLess(registration.index("if let result"), cancelled,
+                                        "an already completed timeout result must keep priority")
+                    else:
+                        self.assertRegex(registration,
+                                         r"lock\.lock\(\)\s+if Task\.isCancelled\s*\{")
+        hold = method(support, "awaitHold")
+        hold_cancel = position(hold, "if Task.isCancelled")
+        hold_ready = position(hold, "} else {", hold_cancel)
+        hold_branch = hold[hold_cancel:hold_ready]
+        self.assertIn("startObserver?.resume()", hold_branch)
+        self.assertLess(position(hold_branch, "lock.unlock()"),
+                        position(hold_branch, "startObserver?.resume()"))
+        self.assertLess(hold_cancel, position(hold, "holdCount += 1"))
+
+        actor = method(camera, "awaitLoadCount")
+        registration = actor[position(actor, "withCheckedThrowingContinuation"):]
+        cancelled = position(registration, "if Task.isCancelled")
+        resumed = position(registration, "continuation.resume(throwing: CancellationError())", cancelled)
+        ready = position(registration, "else if loads.count >= target", resumed)
+        appended = position(registration, "waiters.append", ready)
+        self.assertLess(cancelled, resumed)
+        self.assertLess(resumed, ready)
+        self.assertLess(ready, appended)
+
+        self.assertIn("private final class PreCancellationGate", camera)
+        helper = method(camera, "assertPreCancelledWait")
+        ordered = [
+            "await fulfillment(of: [gate.entered], timeout: 1)",
+            "task.cancel()",
+            "gate.release()",
+            "await fulfillment(of: [finished], timeout: 1)",
+            "let pendingBeforeCleanup = await pending()",
+            "XCTAssertFalse(pendingBeforeCleanup",
+            "await cleanup()",
+            "try await task.value",
+            "XCTAssertTrue(error is CancellationError",
+            "let pendingAfterCleanup = await pending()",
+            "XCTAssertFalse(pendingAfterCleanup",
+        ]
+        positions = [position(helper, token) for token in ordered]
+        self.assertEqual(sorted(positions), positions)
+        self.assertNotRegex(helper, r"(?i)(?:Thread|Task)\.sleep|sleep\(")
+        groups = {
+            "testPreCancelledSupportRegistrationsResumeAndClearStorage": [
+                "state.wait()", "awaitStart()", "awaitHoldObserver()",
+                "awaitPhotosSave()", "awaitCancellation()",
+                "awaitHold(startObserver: nil)",
+            ],
+            "testPreCancelledCameraRegistrationsResumeAndClearStorage": [
+                "assemblyGate.awaitRelease()", "awaitStartCall()",
+                "awaitCaptureCall()", "awaitStartRelease()",
+                "awaitCaptureRelease()",
+            ],
+            "testPreCancelledActorRegistrationResumesAndClearsStorage": [
+                "preparer.awaitLoadCount(1)",
+            ],
+        }
+        for name, operations in groups.items():
+            body = method(camera, name)
+            for operation in operations:
+                self.assertIn(operation, body, f"{name} must directly exercise {operation}")
+
     def test_final_review_controlled_continuation_waits_time_out_and_clean_up(self):
         support = (HERE / "Tests/TestJobSupport.swift").read_text(encoding="utf-8")
         camera = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
@@ -1282,7 +1388,7 @@ class SourceContractTests(unittest.TestCase):
             "waitUntilCancelled", "hold",
         ]:
             self.assertIn("withTestTimeout(", method(support, name), name)
-        self.assertEqual(6, camera.count("withCheckedThrowingContinuation"))
+        self.assertEqual(7, camera.count("withCheckedThrowingContinuation"))
         self.assertEqual(6, camera.count("withTaskCancellationHandler"))
         self.assertEqual(6, support.count("withCheckedThrowingContinuation"))
         self.assertGreaterEqual(support.count("withTaskCancellationHandler"), 6)
