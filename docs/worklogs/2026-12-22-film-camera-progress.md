@@ -5,9 +5,9 @@
 ## 当前状态
 
 - 分支：`feature/ios-film-camera`
-- HEAD：`832c34e9afced81fc8cdfaff2597e23189e1cff3`
+- 代码验证 HEAD：`832c34e9afced81fc8cdfaff2597e23189e1cff3`；本日志与构建说明由后续文档提交追加。
 - 工作树：`D:\思想集\胶片模拟\.worktrees\ios-film-camera`
-- 工作树干净；所有相关提交仅保存在本地，未 push、未合并 main。
+- 上述代码复验时工作树干净；所有相关提交仅保存在本地，未 push、未合并 main。
 - 原检出及用户已有状态未清理、未覆盖。
 - 最终独立全分支复审：源码可交付性 Approved，Critical／Important／Minor 均为零。
 - Apple 运行验收：Pending。不能据本日志宣称 App 已在模拟器或 iPhone 跑通。
