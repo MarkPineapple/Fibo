@@ -200,6 +200,30 @@ final class EngineClientTests: XCTestCase {
         try await expectCancelled(render)
     }
 
+    func testUnknownSourceRecipeFailsAtWireWithoutFallback() async throws {
+        let fixture = try FixtureImages.displayP3HEIC12MP()
+        defer { try? FileManager.default.removeItem(at: fixture.deletingLastPathComponent()) }
+        let unknown = "original.retired_but_preserved"
+        let source = try FixtureSources.make(url: fixture, recipeID: unknown)
+        let engine = try await Task.detached { try EngineClient(bundle: .main) }.value
+        let wireProbe = WireProbe()
+        engine.wireCreatedForTesting = { recipeID, wire in
+            wireProbe.record(recipeID: recipeID, wire: wire)
+        }
+        let operation = UUID()
+        engine.prepare(operation: operation)
+
+        do {
+            _ = try await engine.render(source, operation: operation)
+            XCTFail("an unknown saved recipe must fail instead of using the current selection")
+        } catch RecipeError.unknownRecipe(let id) {
+            XCTAssertEqual(id, unknown)
+        }
+
+        XCTAssertNil(wireProbe.last)
+        XCTAssertEqual(source.recipeID, unknown)
+    }
+
     private func waitUntil(_ condition: @escaping () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(10)
         while !condition() && ContinuousClock.now < deadline {

@@ -36,8 +36,10 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
     private let lock = NSLock()
     private let startError: Error?
     private let holdStart: Bool
+    private let holdCapture: Bool
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     private var settingsSnapshots: [CaptureSettings] = []
+    private var recipeSnapshots: [String] = []
     private var seeds: [Int] = []
     private var sourceIDs: [UUID] = []
     private var sourceDimensions: [(width: Int, height: Int)] = []
@@ -48,13 +50,18 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
     private var startReleased = false
     private var startWaiting: CheckedContinuation<Void, Never>?
     private var startObserver: CheckedContinuation<Void, Never>?
+    private var captureReleased = false
+    private var captureWaiting: CheckedContinuation<Void, Never>?
+    private var captureObserver: CheckedContinuation<Void, Never>?
 
-    init(startError: Error? = nil, holdStart: Bool = false) {
+    init(startError: Error? = nil, holdStart: Bool = false, holdCapture: Bool = false) {
         self.startError = startError
         self.holdStart = holdStart
+        self.holdCapture = holdCapture
     }
 
     var capturedSettings: [CaptureSettings] { lock.lock(); defer { lock.unlock() }; return settingsSnapshots }
+    var capturedRecipeIDs: [String] { lock.lock(); defer { lock.unlock() }; return recipeSnapshots }
     var capturedSeeds: [Int] { lock.lock(); defer { lock.unlock() }; return seeds }
     var capturedSourceIDs: [UUID] { lock.lock(); defer { lock.unlock() }; return sourceIDs }
     var capturedDimensions: [(width: Int, height: Int)] {
@@ -83,6 +90,28 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         startReleased = true
         let continuation = startWaiting
         startWaiting = nil
+        lock.unlock()
+        continuation?.resume()
+    }
+
+    func waitUntilCaptureCalled() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if captures > 0 {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                captureObserver = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func releaseCapture() {
+        lock.lock()
+        captureReleased = true
+        let continuation = captureWaiting
+        captureWaiting = nil
         lock.unlock()
         continuation?.resume()
     }
@@ -116,20 +145,36 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         lock.unlock()
     }
 
-    func capture(settings: CaptureSettings, grainSeed: Int,
+    func capture(settings: CaptureSettings, recipeID: String, grainSeed: Int,
                  orientation: AVCaptureVideoOrientation) async throws -> CapturedSource {
         let id = UUID()
         lock.lock()
         settingsSnapshots.append(settings)
+        recipeSnapshots.append(recipeID)
         seeds.append(grainSeed)
         sourceIDs.append(id)
         sourceDimensions.append((width: 4032, height: 3024))
         captures += 1
+        let observer = captureObserver
+        captureObserver = nil
         lock.unlock()
+        observer?.resume()
+        if holdCapture {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if captureReleased {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    captureWaiting = continuation
+                    lock.unlock()
+                }
+            }
+        }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let url = root.appendingPathComponent("\(id.uuidString).heic")
         try Data([1]).write(to: url, options: .atomic)
-        return CapturedSource(id: id, url: url, settings: settings, grainSeed: grainSeed,
+        return CapturedSource(id: id, url: url, settings: settings, recipeID: recipeID, grainSeed: grainSeed,
                               codec: "heic", width: 4032, height: 3024, createdAt: Date())
     }
 }
@@ -171,6 +216,133 @@ final class CameraViewModelTests: XCTestCase {
         await coordinator.drainForTesting()
         XCTAssertTrue(camera.stopCalled)
         XCTAssertEqual(coordinator.jobs.first?.state, .needsRetry)
+    }
+
+    func testSlowShutterKeepsDaylightSnapshotWhenSelectionChangesToPortrait() async throws {
+        let suite = "FilmCameraTests.Settings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = temporaryJobRoot()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let settings = SettingsStore(defaults: defaults)
+        let settingsSnapshot = CaptureSettings(
+            exposureCompensationEV: 0.75,
+            grainEnabled: false,
+            halationEnabled: true
+        )
+        settings.update(
+            exposureCompensationEV: settingsSnapshot.exposureCompensationEV,
+            grainEnabled: settingsSnapshot.grainEnabled,
+            halationEnabled: settingsSnapshot.halationEnabled
+        )
+        let camera = CameraDrivingSpy(holdCapture: true)
+        let processor = ProcessingSpy(holdFirstUntilRelease: true)
+        defer {
+            camera.releaseCapture()
+            processor.releaseFirst()
+        }
+        let coordinator = RenderCoordinator(
+            store: JobStore(root: root),
+            processor: processor,
+            memory: MemoryPolicySpy(allowed: true)
+        )
+        let previewModel = CameraPreviewModel(
+            requestedRecipeID: "original.daylight_250d",
+            preparer: FailedPreviewAssetPreparer(reason: "selection-only test")
+        )
+        let model = CameraViewModel(
+            settings: settings,
+            camera: camera,
+            coordinator: coordinator,
+            previewModel: previewModel
+        )
+        await model.start()
+
+        let shutter = Task { try await model.shutter(orientation: .portrait) }
+        await camera.waitUntilCaptureCalled()
+        model.selectRecipe("original.portrait_400")
+        settings.update(exposureCompensationEV: -1.25, grainEnabled: true, halationEnabled: false)
+        let seedSnapshot = try XCTUnwrap(camera.capturedSeeds.first)
+        camera.releaseCapture()
+        try await shutter.value
+        let job = try XCTUnwrap(coordinator.jobs.first)
+        await processor.waitUntilFirstHold()
+        processor.releaseFirst()
+        await coordinator.drainForTesting()
+
+        XCTAssertEqual(camera.capturedRecipeIDs, ["original.daylight_250d"])
+        XCTAssertEqual(camera.capturedSettings, [settingsSnapshot])
+        XCTAssertEqual(job.source.recipeID, "original.daylight_250d")
+        XCTAssertEqual(job.source.settings, settingsSnapshot)
+        XCTAssertEqual(job.source.grainSeed, seedSnapshot)
+        XCTAssertEqual(job.source.schemaVersion, 2)
+        XCTAssertEqual(previewModel.requestedRecipeID, "original.portrait_400")
+        XCTAssertNotEqual(settings.settings, settingsSnapshot)
+    }
+
+    func testRetryPreservesAllThreeRecipesSettingsAndSeeds() async throws {
+        let suite = "FilmCameraTests.Settings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = temporaryJobRoot()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let settings = SettingsStore(defaults: defaults)
+        let camera = CameraDrivingSpy()
+        let processor = ProcessingSpy()
+        let coordinator = RenderCoordinator(
+            store: JobStore(root: root),
+            processor: processor,
+            memory: MemoryPolicySpy(allowed: true)
+        )
+        let previewModel = CameraPreviewModel(
+            requestedRecipeID: "original.daylight_250d",
+            preparer: FailedPreviewAssetPreparer(reason: "selection-only test")
+        )
+        let model = CameraViewModel(
+            settings: settings,
+            camera: camera,
+            coordinator: coordinator,
+            previewModel: previewModel
+        )
+        await model.start()
+        let recipeIDs = [
+            "original.daylight_250d",
+            "original.portrait_400",
+            "original.tungsten_500t",
+        ]
+
+        for (index, recipeID) in recipeIDs.enumerated() {
+            settings.update(
+                exposureCompensationEV: Double(index) - 1,
+                grainEnabled: index != 1,
+                halationEnabled: index != 2
+            )
+            model.selectRecipe(recipeID)
+            processor.failNext(with: CaptureError.failed("hold for retry \(recipeID)"))
+            try await model.shutter(orientation: .portrait)
+            await coordinator.drainForTesting()
+        }
+        let failedJobs = coordinator.jobs
+        XCTAssertEqual(failedJobs.count, 3)
+        let expectedSettings = failedJobs.map(\.source.settings)
+        let expectedSeeds = failedJobs.map(\.source.grainSeed)
+        let expectedIDs = failedJobs.map(\.id)
+
+        for job in failedJobs {
+            try coordinator.retry(job.id)
+            await coordinator.drainForTesting()
+        }
+
+        XCTAssertEqual(failedJobs.map(\.source.recipeID), recipeIDs)
+        XCTAssertEqual(processor.recipeIDs, recipeIDs + recipeIDs)
+        XCTAssertEqual(processor.settingsSnapshots, expectedSettings + expectedSettings)
+        XCTAssertEqual(processor.seeds, expectedSeeds + expectedSeeds)
+        XCTAssertEqual(processor.sourceIDs, expectedIDs + expectedIDs)
+        XCTAssertTrue(coordinator.jobs.isEmpty)
     }
 
     func testDeniedCameraRestoresJobsWithoutCapturing() async throws {

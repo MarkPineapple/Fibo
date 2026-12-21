@@ -4,7 +4,7 @@ import Foundation
 protocol CameraDriving: AnyObject {
     func start() async throws
     func stop() async
-    func capture(settings: CaptureSettings, grainSeed: Int,
+    func capture(settings: CaptureSettings, recipeID: String, grainSeed: Int,
                  orientation: AVCaptureVideoOrientation) async throws -> CapturedSource
 }
 
@@ -39,6 +39,7 @@ final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDele
                                 AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private struct PendingCapture {
         let settings: CaptureSettings
+        let recipeID: String
         let grainSeed: Int
         let continuation: CheckedContinuation<CapturedSource, Error>
         var source: CapturedSource?
@@ -145,7 +146,7 @@ final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDele
         videoOutput.setSampleBufferDelegate(self, queue: previewQueue)
     }
 
-    func capture(settings: CaptureSettings, grainSeed: Int,
+    func capture(settings: CaptureSettings, recipeID: String, grainSeed: Int,
                  orientation: AVCaptureVideoOrientation) async throws -> CapturedSource {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
@@ -162,7 +163,7 @@ final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDele
                     connection.videoOrientation = orientation
                 }
                 self.pending[photoSettings.uniqueID] = PendingCapture(
-                    settings: settings, grainSeed: grainSeed, continuation: continuation)
+                    settings: settings, recipeID: recipeID, grainSeed: grainSeed, continuation: continuation)
                 self.output.capturePhoto(with: photoSettings, delegate: self)
             }
         }
@@ -193,7 +194,8 @@ final class CameraController: NSObject, CameraDriving, AVCapturePhotoCaptureDele
                 guard let data = photo.fileDataRepresentation() else { throw CaptureError.failed("empty photo") }
                 let info = try CapturedSource.inspect(data)
                 request.source = try self.inbox.store(
-                    data: data, settings: request.settings, grainSeed: request.grainSeed,
+                    data: data, settings: request.settings, recipeID: request.recipeID,
+                    grainSeed: request.grainSeed,
                     codec: info.codec, width: info.width, height: info.height)
             } catch {
                 request.processingError = error

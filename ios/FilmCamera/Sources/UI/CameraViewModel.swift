@@ -9,6 +9,7 @@ final class CameraViewModel {
     let settings: SettingsStore
     let coordinator: RenderCoordinator
     private let camera: CameraDriving
+    private let previewModel: CameraPreviewModel?
     private(set) var ready = false
     private(set) var capturing = false
     var banner: String?
@@ -18,10 +19,20 @@ final class CameraViewModel {
     private var lifecycleTail: Task<Void, Never>?
     private var wantsCamera = false
 
-    init(settings: SettingsStore, camera: CameraDriving, coordinator: RenderCoordinator) {
+    init(
+        settings: SettingsStore,
+        camera: CameraDriving,
+        coordinator: RenderCoordinator,
+        previewModel: CameraPreviewModel? = nil
+    ) {
         self.settings = settings
         self.camera = camera
         self.coordinator = coordinator
+        self.previewModel = previewModel
+    }
+
+    func selectRecipe(_ recipeID: String) {
+        previewModel?.select(recipeID)
     }
 
     func start() async {
@@ -100,10 +111,12 @@ final class CameraViewModel {
         }
         capturing = true
         defer { capturing = false }
-        let snapshot = settings.settings
+        let settingsSnapshot = settings.settings
+        let recipeSnapshot = previewModel?.requestedRecipeID ?? RecipeStore.historicalDaylightRecipeID
         let seed = Int.random(in: 1...Int(Int32.max))
         do {
-            let source = try await camera.capture(settings: snapshot, grainSeed: seed, orientation: orientation)
+            let source = try await camera.capture(settings: settingsSnapshot, recipeID: recipeSnapshot, grainSeed: seed,
+                                                  orientation: orientation)
             try coordinator.enqueue(source)
             banner = nil
         } catch {

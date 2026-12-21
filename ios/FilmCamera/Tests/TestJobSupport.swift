@@ -11,8 +11,10 @@ func makeSources(count: Int, inboxRoot: URL) throws -> [CapturedSource] {
         let id = UUID()
         let url = inboxRoot.appendingPathComponent("\(id.uuidString).heic")
         try Data([UInt8(index)]).write(to: url, options: .atomic)
-        return CapturedSource(id: id, url: url, settings: CaptureSettings(), grainSeed: 100 + index,
-                              codec: "heic", width: 4032, height: 3024, createdAt: Date())
+        return CapturedSource(
+            id: id, url: url, settings: CaptureSettings(), recipeID: "original.daylight_250d",
+            grainSeed: 100 + index, codec: "heic", width: 4032, height: 3024, createdAt: Date()
+        )
     }
 }
 
@@ -42,6 +44,9 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
     private var active = 0
     private var maximum = 0
     private var recordedSeeds: [Int] = []
+    private var recordedRecipeIDs: [String] = []
+    private var recordedSettings: [CaptureSettings] = []
+    private var recordedSourceIDs: [UUID] = []
     private var recordedPreparedIDs: [UUID] = []
     private var recordedAssetIDs: [String] = []
     private var preparedOperations = Set<UUID>()
@@ -65,6 +70,9 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
 
     var maximumConcurrentJobs: Int { lock.lock(); defer { lock.unlock() }; return maximum }
     var seeds: [Int] { lock.lock(); defer { lock.unlock() }; return recordedSeeds }
+    var recipeIDs: [String] { lock.lock(); defer { lock.unlock() }; return recordedRecipeIDs }
+    var settingsSnapshots: [CaptureSettings] { lock.lock(); defer { lock.unlock() }; return recordedSettings }
+    var sourceIDs: [UUID] { lock.lock(); defer { lock.unlock() }; return recordedSourceIDs }
     var preparedIDs: [UUID] { lock.lock(); defer { lock.unlock() }; return recordedPreparedIDs }
     var savedAssetIDs: [String] { lock.lock(); defer { lock.unlock() }; return recordedAssetIDs }
 
@@ -157,6 +165,9 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         maximum = max(maximum, active)
         let isFirstProcess = recordedSeeds.isEmpty
         recordedSeeds.append(source.grainSeed)
+        recordedRecipeIDs.append(source.recipeID)
+        recordedSettings.append(source.settings)
+        recordedSourceIDs.append(source.id)
         let failure = nextError
         nextError = nil
         let wasPrepared = preparedOperations.contains(operation)

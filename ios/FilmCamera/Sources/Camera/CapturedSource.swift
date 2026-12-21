@@ -21,6 +21,7 @@ enum CaptureError: Error, Equatable {
 }
 
 struct CapturedSource: Codable, Equatable, Sendable {
+    static let currentSchemaVersion = 2
     private static let historicalDaylightRecipeID = "original.daylight_250d"
 
     let id: UUID
@@ -32,16 +33,17 @@ struct CapturedSource: Codable, Equatable, Sendable {
     let width: Int
     let height: Int
     let createdAt: Date
+    let schemaVersion: Int
 
     private enum CodingKeys: String, CodingKey {
-        case id, url, settings, recipeID, grainSeed, codec, width, height, createdAt
+        case id, url, settings, recipeID, grainSeed, codec, width, height, createdAt, schemaVersion
     }
 
     init(
         id: UUID,
         url: URL,
         settings: CaptureSettings,
-        recipeID: String = Self.historicalDaylightRecipeID,
+        recipeID: String,
         grainSeed: Int,
         codec: String,
         width: Int,
@@ -57,21 +59,59 @@ struct CapturedSource: Codable, Equatable, Sendable {
         self.width = width
         self.height = height
         self.createdAt = createdAt
+        self.schemaVersion = Self.currentSchemaVersion
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedSchemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        guard (1...Self.currentSchemaVersion).contains(decodedSchemaVersion) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .schemaVersion,
+                in: container,
+                debugDescription: "unsupported captured source schema version \(decodedSchemaVersion)"
+            )
+        }
+        let decodedRecipeID: String
+        if decodedSchemaVersion == 1 {
+            // Only the historical v1 payload may infer the original daylight recipe.
+            decodedRecipeID = try container.decodeIfPresent(String.self, forKey: .recipeID)
+                ?? Self.historicalDaylightRecipeID
+        } else {
+            decodedRecipeID = try container.decode(String.self, forKey: .recipeID)
+        }
+        guard !decodedRecipeID.isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .recipeID,
+                in: container,
+                debugDescription: "captured source recipe ID must not be empty"
+            )
+        }
+
         id = try container.decode(UUID.self, forKey: .id)
         url = try container.decode(URL.self, forKey: .url)
         settings = try container.decode(CaptureSettings.self, forKey: .settings)
-        // Transitional v1 compatibility only. Schema v2 validation belongs to the next task.
-        recipeID = try container.decodeIfPresent(String.self, forKey: .recipeID)
-            ?? Self.historicalDaylightRecipeID
+        recipeID = decodedRecipeID
         grainSeed = try container.decode(Int.self, forKey: .grainSeed)
         codec = try container.decode(String.self, forKey: .codec)
         width = try container.decode(Int.self, forKey: .width)
         height = try container.decode(Int.self, forKey: .height)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
+        schemaVersion = Self.currentSchemaVersion
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(url, forKey: .url)
+        try container.encode(settings, forKey: .settings)
+        try container.encode(recipeID, forKey: .recipeID)
+        try container.encode(grainSeed, forKey: .grainSeed)
+        try container.encode(codec, forKey: .codec)
+        try container.encode(width, forKey: .width)
+        try container.encode(height, forKey: .height)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(Self.currentSchemaVersion, forKey: .schemaVersion)
     }
 
     static func is12MP(width: Int, height: Int) -> Bool {
@@ -102,13 +142,15 @@ struct SourceInbox {
             .appendingPathComponent("FilmCamera/Inbox", isDirectory: true)
     }
 
-    func store(data: Data, settings: CaptureSettings, grainSeed: Int,
+    func store(data: Data, settings: CaptureSettings, recipeID: String, grainSeed: Int,
                codec: String, width: Int, height: Int) throws -> CapturedSource {
         let id = UUID()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let url = root.appendingPathComponent("\(id.uuidString).\(codec)")
         try data.write(to: url, options: .atomic)
-        return CapturedSource(id: id, url: url, settings: settings, grainSeed: grainSeed,
-                              codec: codec, width: width, height: height, createdAt: Date())
+        return CapturedSource(
+            id: id, url: url, settings: settings, recipeID: recipeID, grainSeed: grainSeed,
+            codec: codec, width: width, height: height, createdAt: Date()
+        )
     }
 }

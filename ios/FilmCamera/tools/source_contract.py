@@ -970,7 +970,6 @@ class SourceContractTests(unittest.TestCase):
             "original.daylight_250d",
         ]:
             self.assertIn(token, source)
-        self.assertNotIn("schemaVersion", source)
 
         tests = (HERE / "Tests/RecipeStoreTests.swift").read_text(encoding="utf-8")
         for token in [
@@ -983,6 +982,123 @@ class SourceContractTests(unittest.TestCase):
             self.assertIn(token, tests)
         captured_tests = (HERE / "Tests/CapturedSourceTests.swift").read_text(encoding="utf-8")
         self.assertIn("testLegacySourceWithoutRecipeIDDecodesAsHistoricalDaylight", captured_tests)
+
+
+    def test_task4_captured_source_v2_decode_encode_and_xctest_contract(self):
+        source = (HERE / "Sources/Camera/CapturedSource.swift").read_text(encoding="utf-8")
+        for token in [
+            "static let currentSchemaVersion = 2", "let schemaVersion: Int",
+            "case id, url, settings, recipeID, grainSeed, codec, width, height, createdAt, schemaVersion",
+            "decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1",
+            "decodeIfPresent(String.self, forKey: .recipeID)",
+            "decode(String.self, forKey: .recipeID)", "Self.historicalDaylightRecipeID",
+            "func encode(to encoder: Encoder) throws",
+            "encode(Self.currentSchemaVersion, forKey: .schemaVersion)",
+            "store(data: Data, settings: CaptureSettings, recipeID: String, grainSeed: Int",
+        ]:
+            self.assertIn(token, source)
+        production_init = source[source.index("init(\n        id: UUID"):source.index("init(from decoder:")]
+        self.assertNotIn("recipeID: String =", production_init)
+        self.assertIn("self.schemaVersion = Self.currentSchemaVersion", production_init)
+        decoder = source[source.index("init(from decoder:"):source.index("static func is12MP")]
+        for token in ["decodedSchemaVersion == 1", "!decodedRecipeID.isEmpty", "1...Self.currentSchemaVersion"]:
+            self.assertIn(token, decoder)
+        self.assertNotIn("RecipeStore", source)
+
+        tests = (HERE / "Tests/CapturedSourceTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testInboxPersistsImmutableCaptureSnapshot",
+            "testLegacySourceWithoutRecipeIDDecodesAsHistoricalDaylight",
+            "testVersion1WithExplicitRecipePreservesItAndMigratesToVersion2",
+            "testVersion2RequiresRecipeID", "testEmptyRecipeIDAndFutureSchemaAreRejected",
+            "testUnknownNonemptyRecipeIDSurvivesCodableRoundTrip",
+            'object["schemaVersion"] as? Int, 2',
+            'migrated["recipeID"] as? String, "original.daylight_250d"',
+        ]:
+            self.assertIn(token, tests)
+
+    def test_task4_shutter_snapshots_all_capture_inputs_before_first_await(self):
+        camera = (HERE / "Sources/Camera/CameraController.swift").read_text(encoding="utf-8")
+        for token in [
+            "func capture(settings: CaptureSettings, recipeID: String, grainSeed: Int,",
+            "private struct PendingCapture", "let recipeID: String",
+            "settings: settings, recipeID: recipeID, grainSeed: grainSeed",
+            "data: data, settings: request.settings, recipeID: request.recipeID",
+        ]:
+            self.assertIn(token, camera)
+        model = (HERE / "Sources/UI/CameraViewModel.swift").read_text(encoding="utf-8")
+        for token in [
+            "private let previewModel: CameraPreviewModel?",
+            "previewModel: CameraPreviewModel? = nil", "func selectRecipe(_ recipeID: String)",
+            "previewModel?.select(recipeID)", "let settingsSnapshot = settings.settings",
+            "let recipeSnapshot = previewModel?.requestedRecipeID ?? RecipeStore.historicalDaylightRecipeID",
+            "let seed = Int.random(in: 1...Int(Int32.max))",
+            "camera.capture(settings: settingsSnapshot, recipeID: recipeSnapshot, grainSeed: seed",
+        ]:
+            self.assertIn(token, model)
+        shutter = model[model.index("func shutter(orientation:"):model.index("func background() async")]
+        ordered = [
+            "let settingsSnapshot = settings.settings",
+            "let recipeSnapshot = previewModel?.requestedRecipeID ?? RecipeStore.historicalDaylightRecipeID",
+            "let seed = Int.random(in: 1...Int(Int32.max))",
+            "let source = try await camera.capture(",
+        ]
+        positions = [shutter.index(token) for token in ordered]
+        self.assertEqual(sorted(positions), positions)
+        self.assertNotIn("await", shutter[:positions[-1]])
+        app = (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8")
+        self.assertIn("coordinator: coordinator, previewModel: previewModel", app)
+
+        tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+        name = "testSlowShutterKeepsDaylightSnapshotWhenSelectionChangesToPortrait"
+        self.assertIn(f"func {name}()", tests)
+        body = tests[tests.index(f"func {name}()"):tests.index("\n    func ", tests.index(f"func {name}()") + 1)]
+        for token in [
+            "CameraDrivingSpy(holdCapture: true)", "await camera.waitUntilCaptureCalled()",
+            'model.selectRecipe("original.portrait_400")', "camera.releaseCapture()",
+            "await processor.waitUntilFirstHold()", "processor.releaseFirst()",
+            'camera.capturedRecipeIDs, ["original.daylight_250d"]',
+            'job.source.recipeID, "original.daylight_250d"',
+            'previewModel.requestedRecipeID, "original.portrait_400"',
+            "job.source.settings, settingsSnapshot", "job.source.grainSeed, seedSnapshot",
+        ]:
+            self.assertIn(token, body)
+        self.assertNotRegex(body, r"(?i)(?:Thread|Task)\.sleep|sleep\(")
+        self.assertIn("func testRetryPreservesAllThreeRecipesSettingsAndSeeds()", tests)
+
+        capture_tests = (HERE / "Tests/CameraPreviewCaptureTests.swift").read_text(encoding="utf-8")
+        self.assertIn('recipeID: "original.tungsten_500t"', capture_tests)
+        self.assertIn("source.schemaVersion, 2", capture_tests)
+        production = "\n".join(path.read_text(encoding="utf-8")
+                               for path in (HERE / "Sources").rglob("*.swift"))
+        self.assertNotIn("FilmCamera.selectedRecipe.v1", production)
+
+    def test_task4_recovery_unknown_wire_and_unreadable_xctest_contract(self):
+        tests = (HERE / "Tests/JobStoreTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testLegacyV1JobMigratesToDaylightSchemaV2AndPersistsMigration",
+            "testColdRecoveryPreservesThreeRecipesSettingsSeedsAndInterruptedStates",
+            "testColdRecoveryPreservesUnknownNonemptyRecipeID",
+            "testEmptyRecipeIDAndFutureSchemaBecomeUnreadableWithoutDeletingSources",
+            "testAdoptRebuildsSourceURLAndSavedRecoveryCleansFolder",
+            'persisted["schemaVersion"] as? Int, 2',
+            'persisted["recipeID"] as? String, "original.daylight_250d"',
+            ".running, .saving, .needsRetry", "精算被中断，原始照片已保留",
+            "相册保存未确认，请先检查相册；重试可能产生重复",
+            'recipeID: "original.daylight_250d"', 'recipeID: "original.portrait_400"',
+            '"original.tungsten_500t",',
+        ]:
+            self.assertIn(token, tests)
+        engine_tests = (HERE / "Tests/EngineClientTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testUnknownSourceRecipeFailsAtWireWithoutFallback",
+            'let unknown = "original.retired_but_preserved"',
+            "catch RecipeError.unknownRecipe(let id)", "XCTAssertNil(wireProbe.last)",
+        ]:
+            self.assertIn(token, engine_tests)
+        store = (HERE / "Sources/Jobs/JobStore.swift").read_text(encoding="utf-8")
+        self.assertNotIn("RecipeStore", store)
+        self.assertNotIn("requestedRecipeID", store)
 
 
 if __name__ == "__main__":

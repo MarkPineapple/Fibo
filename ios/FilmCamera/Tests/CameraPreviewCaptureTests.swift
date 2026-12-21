@@ -235,9 +235,12 @@ final class CameraPreviewCaptureTests: XCTestCase {
     ) async throws -> CapturedSource {
         let source = try await controller.capture(
             settings: CaptureSettings(),
+            recipeID: "original.tungsten_500t",
             grainSeed: 7,
             orientation: .landscapeRight
         )
+        XCTAssertEqual(source.recipeID, "original.tungsten_500t", file: file, line: line)
+        XCTAssertEqual(source.schemaVersion, 2, file: file, line: line)
         XCTAssertEqual(source.width, 4032, file: file, line: line)
         XCTAssertEqual(source.height, 3024, file: file, line: line)
         XCTAssertTrue(

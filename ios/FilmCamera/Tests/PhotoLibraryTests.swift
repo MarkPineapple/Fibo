@@ -135,8 +135,10 @@ final class CaptureProcessorTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
         let sourceURL = folder.appendingPathComponent("missing.heic")
-        let source = CapturedSource(id: UUID(), url: sourceURL, settings: CaptureSettings(), grainSeed: 42,
-                                    codec: "heic", width: 4032, height: 3024, createdAt: Date())
+        let source = CapturedSource(
+            id: UUID(), url: sourceURL, settings: CaptureSettings(), recipeID: "original.daylight_250d",
+            grainSeed: 42, codec: "heic", width: 4032, height: 3024, createdAt: Date()
+        )
         let image = try FixtureImages.displayP3Image12MP()
         let metrics = RenderMetrics(rowStridePixels: 4032, engineMilliseconds: 1,
                                     peakFootprint: 1, engineHeldBytes: 1)
@@ -180,9 +182,11 @@ final class CaptureProcessorTests: XCTestCase {
         let operation = UUID()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let source = CapturedSource(id: operation, url: folder.appendingPathComponent("source.heic"),
-                                    settings: CaptureSettings(), grainSeed: 77, codec: "heic",
-                                    width: 4032, height: 3024, createdAt: Date())
+        let source = CapturedSource(
+            id: operation, url: folder.appendingPathComponent("source.heic"),
+            settings: CaptureSettings(), recipeID: "original.portrait_400", grainSeed: 77, codec: "heic",
+            width: 4032, height: 3024, createdAt: Date()
+        )
         let renderer = CaptureRendererSpy { _ in
             XCTFail("a cancelled renderer must not enter its render handler")
             throw CaptureError.failed("render must not run")

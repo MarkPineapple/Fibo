@@ -288,7 +288,11 @@ private struct CameraRootView: View {
         let photos = SystemPhotoLibrary()
         let processor = CaptureProcessor(renderer: engine, photos: photos)
         let coordinator = RenderCoordinator(store: JobStore(), processor: processor, memory: CaptureMemoryPolicy())
-        let model = CameraViewModel(settings: SettingsStore(defaults: .standard), camera: camera, coordinator: coordinator)
+        let model = CameraViewModel(
+            settings: SettingsStore(defaults: .standard),
+            camera: camera,
+            coordinator: coordinator, previewModel: previewModel
+        )
         self.camera = camera
         self.model = model
         self.previewModel = previewModel
