@@ -150,23 +150,42 @@ struct CameraPreviewAssembly {
 func assembleCameraPreview(
     device: MTLDevice,
     bundle: Bundle = .main,
+    recipeStore: RecipeStore? = nil,
     rendererFactory: (MTLDevice, Bundle) throws -> MetalPreviewRenderer = { device, bundle in
         try MetalPreviewRenderer(device: device, bundle: bundle)
     }
 ) -> CameraPreviewAssembly {
-    let renderer: MetalPreviewRenderer?
-    let unavailableReason: String?
+    let resolvedStore: RecipeStore?
+    let preparer: any PreviewAssetPreparing
+    let storeFailureReason: String?
     do {
-        renderer = try rendererFactory(device, bundle)
-        unavailableReason = nil
+        let store = try recipeStore ?? RecipeStore(bundle: bundle)
+        resolvedStore = store
+        preparer = BundlePreviewAssetPreparer(store: store, device: device)
+        storeFailureReason = nil
     } catch {
-        renderer = nil
-        unavailableReason = String(describing: error)
+        let reason = String(describing: error)
+        resolvedStore = nil
+        preparer = FailedPreviewAssetPreparer(reason: reason)
+        storeFailureReason = reason
     }
 
+    let renderer: MetalPreviewRenderer?
+    let rendererFailureReason: String?
+    do {
+        renderer = try rendererFactory(device, bundle)
+        rendererFailureReason = nil
+    } catch {
+        renderer = nil
+        rendererFailureReason = String(describing: error)
+    }
+    let unavailableReason = rendererFailureReason ?? storeFailureReason
+    let defaultRecipe = resolvedStore?.orderedRecipes.first
+
     let model = CameraPreviewModel(
-        preparer: BundlePreviewAssetPreparer(device: device),
-        bundle: bundle,
+        requestedRecipeID: resolvedStore?.defaultRecipeID ?? RecipeStore.historicalDaylightRecipeID,
+        recipeDisplayName: defaultRecipe?.displayName ?? "日光 250D",
+        preparer: preparer,
         qualityHandler: { [weak renderer] quality in
             renderer?.update(quality: quality)
         },
@@ -244,19 +263,26 @@ private struct CameraRootView: View {
     private func assembleCamera() async {
         guard model == nil, startupError == nil else { return }
         let engine: EngineClient
+        let recipeStore: RecipeStore
         do {
-            engine = try await Task.detached { try EngineClient(bundle: .main) }.value
+            let assembled = try await Task.detached { () throws -> (EngineClient, RecipeStore) in
+                let recipeStore = try RecipeStore(bundle: .main)
+                let engine = try EngineClient(bundle: .main, recipeStore: recipeStore)
+                return (engine, recipeStore)
+            }.value
+            engine = assembled.0
+            recipeStore = assembled.1
         } catch {
             startupError = "胶片引擎启动失败，无法拍摄：\(error)"
             return
         }
 
         let camera = CameraController()
-        let preview = assembleCameraPreview(device: engine.metalDevice)
+        let preview = assembleCameraPreview(device: engine.metalDevice, recipeStore: recipeStore)
         let previewModel = preview.model
         if let renderer = preview.renderer {
             camera.previewSink = renderer
-            previewModel.select(Daylight250D.id)
+            previewModel.select(recipeStore.defaultRecipeID)
         }
 
         let photos = SystemPhotoLibrary()

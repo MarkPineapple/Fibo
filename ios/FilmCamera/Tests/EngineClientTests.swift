@@ -37,6 +37,24 @@ private final class InvocationProbe: @unchecked Sendable {
     }
 }
 
+private final class WireProbe: @unchecked Sendable {
+    struct Entry {
+        let recipeID: String
+        let wire: String
+    }
+
+    private let lock = NSLock()
+    private var stored: Entry?
+
+    var last: Entry? { lock.lock(); defer { lock.unlock() }; return stored }
+
+    func record(recipeID: String, wire: String) {
+        lock.lock()
+        stored = Entry(recipeID: recipeID, wire: wire)
+        lock.unlock()
+    }
+}
+
 private enum RenderTestError: Error { case timeout }
 
 @MainActor
@@ -44,10 +62,14 @@ final class EngineClientTests: XCTestCase {
     func testFullRenderReturnsOpaqueP3AndDoesNotBlockMain() async throws {
         let fixture = try FixtureImages.displayP3HEIC12MP()
         defer { try? FileManager.default.removeItem(at: fixture.deletingLastPathComponent()) }
-        let source = try FixtureSources.make(url: fixture)
+        let source = try FixtureSources.make(url: fixture, recipeID: "original.portrait_400")
         let engine = try await Task.detached { try EngineClient(bundle: .main) }.value
         let gate = MainThreadRenderGate()
+        let wireProbe = WireProbe()
         engine.engineWorkStartedForTesting = { gate.holdEngineQueueUntilMainMarker() }
+        engine.wireCreatedForTesting = { recipeID, wire in
+            wireProbe.record(recipeID: recipeID, wire: wire)
+        }
         let operation = UUID()
         engine.prepare(operation: operation)
         let render = Task.detached { () throws -> RenderedPhoto in
@@ -68,6 +90,21 @@ final class EngineClientTests: XCTestCase {
         XCTAssertFalse(gate.hasFinished)
         gate.placeMainMarker()
         let rendered = try await render.value
+        let dispatched = try XCTUnwrap(wireProbe.last)
+        XCTAssertEqual(dispatched.recipeID, "original.portrait_400")
+        let wire = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(dispatched.wire.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(wire.count, 26)
+        XCTAssertEqual(wire["film_stock"] as? String, "kodak_portra_400")
+        XCTAssertEqual(wire["print_stock"] as? String, "kodak_portra_endura")
+        XCTAssertEqual(wire["exposure_compensation_ev"] as? Double, 0.5)
+        XCTAssertEqual(wire["grain_active"] as? Bool, true)
+        XCTAssertEqual(wire["grain_sublayers_active"] as? Bool, true)
+        XCTAssertEqual(wire["grain_seed"] as? Int, 42)
+        XCTAssertEqual(wire["halation_active"] as? Bool, true)
+        XCTAssertEqual(wire["glare_active"] as? Bool, true)
+        XCTAssertNil(wire["lut_mode"])
         let image = rendered.image
         XCTAssertEqual(image.width, source.width)
         XCTAssertEqual(image.height, source.height)

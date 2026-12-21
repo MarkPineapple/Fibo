@@ -21,14 +21,58 @@ enum CaptureError: Error, Equatable {
 }
 
 struct CapturedSource: Codable, Equatable, Sendable {
+    private static let historicalDaylightRecipeID = "original.daylight_250d"
+
     let id: UUID
     var url: URL
     let settings: CaptureSettings
+    let recipeID: String
     let grainSeed: Int
     let codec: String
     let width: Int
     let height: Int
     let createdAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case id, url, settings, recipeID, grainSeed, codec, width, height, createdAt
+    }
+
+    init(
+        id: UUID,
+        url: URL,
+        settings: CaptureSettings,
+        recipeID: String = Self.historicalDaylightRecipeID,
+        grainSeed: Int,
+        codec: String,
+        width: Int,
+        height: Int,
+        createdAt: Date
+    ) {
+        self.id = id
+        self.url = url
+        self.settings = settings
+        self.recipeID = recipeID
+        self.grainSeed = grainSeed
+        self.codec = codec
+        self.width = width
+        self.height = height
+        self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        url = try container.decode(URL.self, forKey: .url)
+        settings = try container.decode(CaptureSettings.self, forKey: .settings)
+        // Transitional v1 compatibility only. Schema v2 validation belongs to the next task.
+        recipeID = try container.decodeIfPresent(String.self, forKey: .recipeID)
+            ?? Self.historicalDaylightRecipeID
+        grainSeed = try container.decode(Int.self, forKey: .grainSeed)
+        codec = try container.decode(String.self, forKey: .codec)
+        width = try container.decode(Int.self, forKey: .width)
+        height = try container.decode(Int.self, forKey: .height)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+    }
 
     static func is12MP(width: Int, height: Int) -> Bool {
         (width == 4032 && height == 3024) || (width == 3024 && height == 4032)

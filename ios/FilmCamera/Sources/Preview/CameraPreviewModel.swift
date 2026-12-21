@@ -4,20 +4,31 @@ import Observation
 import UIKit
 
 protocol PreviewAssetPreparing: Sendable {
-    func load(recipeID: String, bundle: Bundle) async throws -> PreviewAsset
+    func load(recipeID: String) async throws -> PreviewAsset
 }
 
 struct BundlePreviewAssetPreparer: PreviewAssetPreparing {
+    let store: RecipeStore
     let device: MTLDevice
 
-    init(device: MTLDevice) {
+    init(store: RecipeStore, device: MTLDevice) {
+        self.store = store
         self.device = device
     }
 
-    func load(recipeID: String, bundle: Bundle) async throws -> PreviewAsset {
-        try await Task.detached(priority: .userInitiated) { [device] in
-            try PreviewAsset.load(recipeID: recipeID, bundle: bundle, device: device)
+    func load(recipeID: String) async throws -> PreviewAsset {
+        try await Task.detached(priority: .userInitiated) { [store, device] in
+            let validated = try store.validatedPreview(recipeID: recipeID)
+            return try PreviewAsset.load(validated: validated, device: device)
         }.value
+    }
+}
+
+struct FailedPreviewAssetPreparer: PreviewAssetPreparing {
+    let reason: String
+
+    func load(recipeID: String) async throws -> PreviewAsset {
+        throw RecipeError.invalidResource(reason)
     }
 }
 
@@ -34,6 +45,7 @@ enum CameraPreviewStatus: Equatable {
 final class CameraPreviewModel {
     private(set) var activeAsset: PreviewAsset?
     private(set) var requestedRecipeID: String
+    let recipeDisplayName: String
     private(set) var quality: PreviewQuality
     private(set) var isForeground = true
 
@@ -87,7 +99,6 @@ final class CameraPreviewModel {
     private var memoryWarning = false
 
     @ObservationIgnored private let preparer: any PreviewAssetPreparing
-    @ObservationIgnored private let bundle: Bundle
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let thermalState: @Sendable () -> ProcessInfo.ThermalState
     @ObservationIgnored private let qualityHandler: (@Sendable (PreviewQuality) -> Void)?
@@ -96,9 +107,9 @@ final class CameraPreviewModel {
     @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
 
     init(
-        requestedRecipeID: String = Daylight250D.id,
+        requestedRecipeID: String = RecipeStore.historicalDaylightRecipeID,
+        recipeDisplayName: String = "日光 250D",
         preparer: any PreviewAssetPreparing,
-        bundle: Bundle = .main,
         notificationCenter: NotificationCenter = .default,
         thermalState: @escaping @Sendable () -> ProcessInfo.ThermalState = {
             ProcessInfo.processInfo.thermalState
@@ -109,8 +120,8 @@ final class CameraPreviewModel {
         reloadHandler: (@Sendable () -> Void)? = nil
     ) {
         self.requestedRecipeID = requestedRecipeID
+        self.recipeDisplayName = recipeDisplayName
         self.preparer = preparer
-        self.bundle = bundle
         self.notificationCenter = notificationCenter
         self.thermalState = thermalState
         self.qualityHandler = qualityHandler
@@ -160,9 +171,9 @@ final class CameraPreviewModel {
             showingRecipeID: activeAsset?.recipeID
         )
 
-        return Task { [weak self, preparer, bundle] in
+        return Task { [weak self, preparer] in
             do {
-                let asset = try await preparer.load(recipeID: recipeID, bundle: bundle)
+                let asset = try await preparer.load(recipeID: recipeID)
                 guard !Task.isCancelled,
                       let self,
                       self.generation == expected,

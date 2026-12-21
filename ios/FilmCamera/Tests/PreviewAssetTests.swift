@@ -10,13 +10,14 @@ private enum PreviewAssetFixtureError: Error {
 final class PreviewAssetFixture {
     let temporaryRoot: URL
     let bundle: Bundle
-    let recipeID = Daylight250D.id
+    let recipeID = "original.daylight_250d"
     let recipeRaw: Data
     let lutData: Data
     let manifest: [String: Any]
     let recipeURL: URL
     let manifestURL: URL
     let lutURL: URL
+    let engineResourcesURL: URL
 
     init(lutValues: [Float]? = nil) throws {
         temporaryRoot = FileManager.default.temporaryDirectory
@@ -29,14 +30,11 @@ final class PreviewAssetFixture {
             .appendingPathComponent("Resources/Recipes", isDirectory: true)
         let previewDirectory = bundleRoot
             .appendingPathComponent("Resources/Preview", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: recipeDirectory,
-            withIntermediateDirectories: true
-        )
-        try FileManager.default.createDirectory(
-            at: previewDirectory,
-            withIntermediateDirectories: true
-        )
+        let engineResources = bundleRoot.appendingPathComponent("EngineResources", isDirectory: true)
+        engineResourcesURL = engineResources
+        for directory in [recipeDirectory, previewDirectory, engineResources] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
         let info: [String: Any] = [
             "CFBundleIdentifier": "org.spektralab.tests.PreviewAssetFixture.\(UUID().uuidString)",
             "CFBundleName": "PreviewAssetFixture",
@@ -48,19 +46,44 @@ final class PreviewAssetFixture {
             options: 0
         )
         try infoData.write(to: bundleRoot.appendingPathComponent("Info.plist"))
-        guard let bundle = Bundle(url: bundleRoot) else {
+        guard let bundle = Bundle(url: bundleRoot),
+              let mainRoot = Bundle.main.resourceURL else {
             throw PreviewAssetFixtureError.invalidBundle
         }
         self.bundle = bundle
 
-        guard let canonicalRecipeURL = Bundle.main.url(
-            forResource: recipeID,
-            withExtension: "json",
-            subdirectory: "Resources/Recipes"
-        ) else {
+        let sourceRecipes = mainRoot.appendingPathComponent("Resources/Recipes", isDirectory: true)
+        let recipeFiles = [
+            "catalog.json", "materials.lock.json",
+            "original.daylight_250d.json", "original.portrait_400.json",
+            "original.tungsten_500t.json",
+        ]
+        for name in recipeFiles {
+            try FileManager.default.copyItem(
+                at: sourceRecipes.appendingPathComponent(name),
+                to: recipeDirectory.appendingPathComponent(name)
+            )
+        }
+        let lockData = try Data(contentsOf: recipeDirectory.appendingPathComponent("materials.lock.json"))
+        guard let lock = try JSONSerialization.jsonObject(with: lockData) as? [String: Any],
+              let files = lock["files"] as? [String: String] else {
             throw PreviewAssetFixtureError.invalidRecipe
         }
-        recipeRaw = try Data(contentsOf: canonicalRecipeURL)
+        let sourceEngineResources = mainRoot.appendingPathComponent("EngineResources", isDirectory: true)
+        for path in files.keys.sorted() {
+            let destination = engineResources.appendingPathComponent(path)
+            try FileManager.default.createDirectory(
+                at: destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try FileManager.default.copyItem(
+                at: sourceEngineResources.appendingPathComponent(path),
+                to: destination
+            )
+        }
+
+        recipeURL = recipeDirectory.appendingPathComponent("\(recipeID).json")
+        recipeRaw = try Data(contentsOf: recipeURL)
         guard let recipe = try JSONSerialization.jsonObject(with: recipeRaw) as? [String: Any],
               let preview = recipe["preview"] as? [String: Any],
               let revision = recipe["revision"],
@@ -73,6 +96,7 @@ final class PreviewAssetFixture {
             throw PreviewAssetFixtureError.invalidRecipe
         }
 
+        // Synthetic bytes are temporary XCTest inputs only, never formal Preview resources.
         let expectedValueCount = 33 * 33 * 33 * 3
         let floats: [Float]
         if let lutValues {
@@ -98,7 +122,6 @@ final class PreviewAssetFixture {
         }
         self.lutData = lutData
 
-        recipeURL = recipeDirectory.appendingPathComponent("\(recipeID).json")
         manifestURL = previewDirectory.appendingPathComponent("\(recipeID).json")
         lutURL = previewDirectory.appendingPathComponent("\(recipeID).rgba32f")
         manifest = [
@@ -133,6 +156,10 @@ final class PreviewAssetFixture {
         try restore()
     }
 
+    func makeStore() throws -> RecipeStore {
+        try RecipeStore(bundle: bundle)
+    }
+
     func restore() throws {
         try recipeRaw.write(to: recipeURL)
         try lutData.write(to: lutURL)
@@ -145,7 +172,8 @@ final class PreviewAssetFixture {
     }
 
     func load(device: MTLDevice) throws -> PreviewAsset {
-        try PreviewAsset.load(recipeID: recipeID, bundle: bundle, device: device)
+        let validated = try makeStore().validatedPreview(recipeID: recipeID)
+        return try PreviewAsset.load(validated: validated, device: device)
     }
 
     func cleanup() {
@@ -164,7 +192,7 @@ final class PreviewAssetTests: XCTestCase {
         defer { fixture.cleanup() }
 
         let asset = try fixture.load(device: device)
-        XCTAssertEqual(asset.recipeID, Daylight250D.id)
+        XCTAssertEqual(asset.recipeID, fixture.recipeID)
         XCTAssertEqual(asset.previewSeed, 250003)
         XCTAssertEqual(asset.grainStrength, 0.025)
         XCTAssertEqual(asset.halationStrength, 0.08)

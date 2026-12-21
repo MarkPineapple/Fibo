@@ -4,13 +4,14 @@ import XCTest
 @MainActor
 final class RecipeAndSettingsTests: XCTestCase {
     func testCanonicalRecipePreservesEveryFullWireField() throws {
+        let store = try RecipeStore(bundle: .main)
         let settings = CaptureSettings(
             exposureCompensationEV: 1.5,
             grainEnabled: false,
             halationEnabled: true
         )
         let data = try XCTUnwrap(
-            Daylight250D.wire(settings: settings, grainSeed: 42).data(using: .utf8)
+            store.wire(recipeID: "original.daylight_250d", settings: settings, grainSeed: 42).data(using: .utf8)
         )
         let actual = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -104,12 +105,13 @@ final class RecipeAndSettingsTests: XCTestCase {
     }
 
     func testQualityChangesOnlyPreviewUniformsAndFullWireIsUnaffected() throws {
+        let store = try RecipeStore(bundle: .main)
         let settings = CaptureSettings(
             exposureCompensationEV: 1.0,
             grainEnabled: true,
             halationEnabled: true
         )
-        let before = try Daylight250D.wire(settings: settings, grainSeed: 42)
+        let before = try store.wire(recipeID: "original.daylight_250d", settings: settings, grainSeed: 42)
         let quality = PreviewQualityPolicy.resolve(
             thermalState: .critical,
             memoryWarning: true
@@ -119,7 +121,7 @@ final class RecipeAndSettingsTests: XCTestCase {
             quality: quality,
             seed: 250003
         )
-        let after = try Daylight250D.wire(settings: settings, grainSeed: 42)
+        let after = try store.wire(recipeID: "original.daylight_250d", settings: settings, grainSeed: 42)
 
         XCTAssertFalse(quality.effectsAllowed)
         XCTAssertLessThan(quality.drawableScale, 1)

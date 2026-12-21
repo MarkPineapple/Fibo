@@ -15,7 +15,7 @@ struct CameraScreen: View {
             Color.black.ignoresSafeArea()
             VStack(spacing: 0) {
                 HStack {
-                    Text(Daylight250D.displayName).font(.headline)
+                    Text(previewModel.recipeDisplayName).font(.headline)
                     Spacer()
                     Text("12 MP · P3 HEIC").font(.caption)
                 }

@@ -19,7 +19,7 @@ private actor PreviewAssetPreparerSpy: PreviewAssetPreparing {
     private var requestIDs: [String: [UUID]] = [:]
     private var waiters: [RequestKey: [CheckedContinuation<Void, Never>]] = [:]
 
-    func load(recipeID: String, bundle: Bundle) async throws -> PreviewAsset {
+    func load(recipeID: String) async throws -> PreviewAsset {
         let requestID = UUID()
         return try await withCheckedThrowingContinuation { continuation in
             pending[requestID] = (recipeID, continuation)
@@ -267,7 +267,10 @@ final class CameraPreviewModelTests: XCTestCase {
 
         var settings = CaptureSettings(exposureCompensationEV: 0.5, grainEnabled: true, halationEnabled: true)
         let originalSettings = settings
-        let wireBefore = try Daylight250D.wire(settings: settings, grainSeed: 99)
+        let recipeStore = try RecipeStore(bundle: .main)
+        let wireBefore = try recipeStore.wire(
+            recipeID: "original.daylight_250d", settings: settings, grainSeed: 99
+        )
         for exposure in [-1.0, 0.0, 1.0] {
             settings = CaptureSettings(
                 exposureCompensationEV: exposure,
@@ -291,7 +294,7 @@ final class CameraPreviewModelTests: XCTestCase {
         await fulfillment(of: [thermalApplied], timeout: 1)
         XCTAssertEqual(model.quality, PreviewQuality(effectsAllowed: false, drawableScale: 1))
         XCTAssertEqual(settings, originalSettings)
-        var wireAfter = try Daylight250D.wire(settings: settings, grainSeed: 99)
+        var wireAfter = try recipeStore.wire(recipeID: "original.daylight_250d", settings: settings, grainSeed: 99)
         XCTAssertEqual(wireBefore, wireAfter)
 
         thermal.state = .nominal
@@ -300,7 +303,7 @@ final class CameraPreviewModelTests: XCTestCase {
         XCTAssertEqual(model.quality, PreviewQuality(effectsAllowed: false, drawableScale: 0.60))
         XCTAssertEqual(recorder.memoryWarningCount, 1)
         XCTAssertEqual(settings, originalSettings)
-        wireAfter = try Daylight250D.wire(settings: settings, grainSeed: 99)
+        wireAfter = try recipeStore.wire(recipeID: "original.daylight_250d", settings: settings, grainSeed: 99)
         XCTAssertEqual(wireBefore, wireAfter)
         count = await spy.loadCount("test.A")
         XCTAssertEqual(count, 1)

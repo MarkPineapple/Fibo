@@ -81,10 +81,11 @@ enum FixtureImages {
 }
 
 enum FixtureSources {
-    static func make(url: URL) throws -> CapturedSource {
+    static func make(url: URL, recipeID: String = "original.daylight_250d") throws -> CapturedSource {
         let info = try CapturedSource.inspect(Data(contentsOf: url))
         return CapturedSource(id: UUID(), url: url,
                               settings: CaptureSettings(exposureCompensationEV: 0.5, grainEnabled: true, halationEnabled: true),
-                              grainSeed: 42, codec: info.codec, width: info.width, height: info.height, createdAt: Date())
+                              recipeID: recipeID, grainSeed: 42,
+                              codec: info.codec, width: info.width, height: info.height, createdAt: Date())
     }
 }

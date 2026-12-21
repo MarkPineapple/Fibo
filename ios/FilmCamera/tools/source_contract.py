@@ -82,12 +82,16 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotIn("lut_mode", wire)
 
     def test_swift_has_no_wire_fallback_or_lut_mode_injection(self):
-        recipe = (HERE / "Sources/Recipe/Daylight250D.swift").read_text(encoding="utf-8")
+        recipe = (HERE / "Sources/Recipe/RecipeStore.swift").read_text(encoding="utf-8")
         self.assertIn("RecipeError.invalidResource", recipe)
-        self.assertIn('root["id"] as? String == id', recipe)
-        self.assertIn('root["wire"] as? [String: Any]', recipe)
-        self.assertNotRegex(recipe, r"let wire: \[String: Any\] = \[")
-        self.assertNotIn('"lut_mode"', recipe)
+        self.assertIn("JSONDecoder", recipe)
+        self.assertIn("RecipeDefinition.self", recipe)
+        self.assertIn("func wire(recipeID: String", recipe)
+        self.assertNotIn("[String: Any]", recipe)
+        self.assertNotIn("JSONSerialization", recipe)
+        wire = recipe[recipe.index("func wire(recipeID:"):]
+        self.assertNotIn('"lut_mode"', wire)
+        self.assertNotRegex(wire, r"(?m)^\s*(?:let|var) \w+: \[String: Any\] = \[")
 
     def test_full_wire_xctest_uses_typed_safe_comparisons(self):
         paths = [
@@ -370,18 +374,22 @@ class SourceContractTests(unittest.TestCase):
             self.assertTrue(path.is_file(), f"missing Task 5 file: {path}")
         types = paths["Sources/Preview/PreviewTypes.swift"].read_text(encoding="utf-8")
         asset = paths["Sources/Preview/PreviewAsset.swift"].read_text(encoding="utf-8")
+        store = (HERE / "Sources/Recipe/RecipeStore.swift").read_text(encoding="utf-8")
         renderer = paths["Sources/Preview/MetalPreviewRenderer.swift"].read_text(encoding="utf-8")
         view = paths["Sources/Preview/MetalCameraPreview.swift"].read_text(encoding="utf-8")
         asset_tests = paths["Tests/PreviewAssetTests.swift"].read_text(encoding="utf-8")
         renderer_tests = paths["Tests/MetalPreviewRendererTests.swift"].read_text(encoding="utf-8")
 
         for token in [
-            "final class PreviewAsset: @unchecked Sendable", "SHA256.hash(data:",
-            "recipe_sha256", "lut_sha256", "axis_order", "bake_overrides",
-            "expectedLength", "texture3DDescriptor", ".rgba32Float", "blit.copy(",
+            "final class PreviewAsset: @unchecked Sendable", "expectedLength",
+            "texture3DDescriptor", ".rgba32Float", "blit.copy(",
             "sourceBytesPerRow", "sourceBytesPerImage", "withExtendedLifetime",
         ]:
             self.assertIn(token, asset)
+        for token in [
+            "SHA256.hash(data:", "recipe_sha256", "lut_sha256", "axis_order", "bake_overrides",
+        ]:
+            self.assertIn(token, store)
         self.assertNotIn("identity", asset.lower())
         for token in [
             "CVMetalTextureCacheCreate", "CVMetalTextureCacheCreateTextureFromImage",
@@ -595,12 +603,13 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("testQualityChangesOnlyPreviewUniformsAndFullWireIsUnaffected", recipe_tests)
         self.assertIn("XCTAssertEqual(before, after)", recipe_tests)
 
-        recipe = (HERE / "Sources/Recipe/Daylight250D.swift").read_text(encoding="utf-8")
+        recipe = (HERE / "Sources/Recipe/RecipeStore.swift").read_text(encoding="utf-8")
         engine = (HERE / "Sources/Engine/EngineClient.swift").read_text(encoding="utf-8")
         camera = (HERE / "Sources/UI/CameraViewModel.swift").read_text(encoding="utf-8")
-        self.assertIn('wire["grain_seed"] = grainSeed', recipe)
+        self.assertIn("wire.grainSeed = grainSeed", recipe)
         self.assertIn('spk_render(session, "full"', engine)
-        self.assertNotIn("previewSeed", recipe + engine + camera)
+        wire_body = recipe[recipe.index("func wire(recipeID:"):]
+        self.assertNotIn("previewSeed", wire_body + engine + camera)
         self.assertNotIn("drawableScale", recipe + engine + camera)
 
     def test_task6_review_quality_change_keeps_shutter_capture_seed_contract(self):
@@ -611,7 +620,8 @@ class SourceContractTests(unittest.TestCase):
         body = tests[start:tests.index("\n    func ", start + 1)]
         for token in [
             "CameraDrivingSpy()", "PreviewQualityPolicy.resolve(", "PreviewUniforms.make(",
-            "Daylight250D.wire(settings: settingsBefore, grainSeed: firstSeed)",
+            "let recipeStore = try RecipeStore(bundle: .main)",
+            'recipeID: "original.daylight_250d", settings: settingsBefore, grainSeed: firstSeed',
             "XCTAssertEqual(wireBeforeQuality, wireAfterQuality)",
             "XCTAssertEqual(camera.capturedSettings, [settingsBefore, settingsBefore])",
             "XCTAssertEqual(settings.settings, settingsBefore)",
@@ -690,7 +700,7 @@ class SourceContractTests(unittest.TestCase):
             "struct CameraPreviewAssembly", "func assembleCameraPreview(",
             "rendererFactory:", "rendererUnavailableReason: unavailableReason",
             "camera.previewSink = renderer", "renderer.rejectionHandler", "renderer.validFrameHandler",
-            "MainActor.assumeIsolated", "previewModel.select(Daylight250D.id)",
+            "MainActor.assumeIsolated", "previewModel.select(recipeStore.defaultRecipeID)",
             "previewModel.background()", "previewModel.foreground()",
             "renderer?.setRenderingEnabled(false)", "renderer?.flushTextureCache()",
             "renderer?.prepareForReload()",
@@ -699,7 +709,10 @@ class SourceContractTests(unittest.TestCase):
             self.assertIn(token, app)
         assembly = app[app.index("private func assembleCamera()"):]
         self.assertIn("let engine: EngineClient", assembly)
-        self.assertIn("let preview = assembleCameraPreview(device: engine.metalDevice)", assembly)
+        self.assertIn(
+            "let preview = assembleCameraPreview(device: engine.metalDevice, recipeStore: recipeStore)",
+            assembly,
+        )
         self.assertNotIn("try MetalPreviewRenderer", assembly)
         screen = (HERE / "Sources/UI/CameraScreen.swift").read_text(encoding="utf-8")
         for token in [
@@ -725,10 +738,11 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("let commandID: UInt64", offscreen)
         self.assertIn("commandID: state.commandID", renderer)
         camera = (HERE / "Sources/UI/CameraViewModel.swift").read_text(encoding="utf-8")
-        recipe = (HERE / "Sources/Recipe/Daylight250D.swift").read_text(encoding="utf-8")
+        recipe = (HERE / "Sources/Recipe/RecipeStore.swift").read_text(encoding="utf-8")
         engine = (HERE / "Sources/Engine/EngineClient.swift").read_text(encoding="utf-8")
         self.assertIn("Int.random(in: 1...Int(Int32.max))", camera)
-        self.assertNotIn("previewSeed", camera + recipe + engine)
+        wire_body = recipe[recipe.index("func wire(recipeID:"):]
+        self.assertNotIn("previewSeed", camera + wire_body + engine)
         self.assertIn('spk_render(session, "full"', engine)
         camera_tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
         capture_test = camera_tests[camera_tests.index(
@@ -869,6 +883,106 @@ class SourceContractTests(unittest.TestCase):
         corruption = re.search(r'\("recipe_revision",\s*(\d+)\)', tests)
         self.assertIsNotNone(corruption)
         self.assertNotEqual(recipe["revision"], int(corruption.group(1)))
+
+
+    def test_task3_typed_recipe_store_dispatches_source_recipe_full_render(self):
+        store_path = HERE / "Sources/Recipe/RecipeStore.swift"
+        self.assertTrue(store_path.is_file(), f"missing typed recipe store: {store_path}")
+        store = store_path.read_text(encoding="utf-8")
+        for token in [
+            "struct RecipeDefinition", "struct RecipeWire", "struct RecipeStore: Sendable",
+            "let defaultRecipeID: String", "let orderedRecipes: [RecipeDefinition]",
+            "init(bundle: Bundle = .main) throws", "func recipe(id: String) throws -> RecipeDefinition",
+            "func validatedPreview(recipeID: String) throws -> ValidatedPreviewAsset",
+            "func wire(recipeID: String, settings: CaptureSettings, grainSeed: Int) throws -> String",
+            "struct ValidatedPreviewAsset: Sendable, Equatable", "Resources/Recipes",
+            "catalog", "materials.lock", "EngineResources", "SHA256.hash(data:", "431244",
+            "original.daylight_250d", "original.portrait_400", "original.tungsten_500t",
+            "日光 250D", "人像 400", "灯光 500T", "JSONDecoder", "JSONEncoder",
+        ]:
+            self.assertIn(token, store)
+        self.assertNotIn("[String: Any]", store)
+        self.assertNotIn("JSONSerialization", store)
+        wire_model = store[store.index("struct RecipeWire"):store.index("struct RecipeDefinition")]
+        wire_keys = set(re.findall(r'case \w+ = "([a-z0-9_]+)"', wire_model))
+        self.assertEqual(set(EXPECTED_WIRE), wire_keys)
+        self.assertEqual(26, len(wire_keys))
+        wire_body = store[store.index("func wire("):store.index("private static func read(")]
+        self.assertNotIn('"lut_mode"', wire_body)
+        self.assertEqual({
+            "exposureCompensationEV", "grainActive", "grainSublayersActive",
+            "grainSeed", "halationActive", "glareActive",
+        }, set(re.findall(r"wire\.(\w+) =", wire_body)))
+        material_block = store[
+            store.index("private static let expectedMaterialPaths"):
+            store.index("let defaultRecipeID: String", store.index("private static let expectedMaterialPaths"))
+        ]
+        material_paths = set(re.findall(r'^[ \t]*"([a-z0-9_./]+)",?$', material_block, re.M))
+        lock = json.loads((HERE / "Resources/Recipes/materials.lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(lock["files"]), material_paths)
+        self.assertEqual(12, len(material_paths))
+        self.assertFalse((HERE / "Sources/Recipe/Daylight250D.swift").exists())
+
+        asset = (HERE / "Sources/Preview/PreviewAsset.swift").read_text(encoding="utf-8")
+        for token in [
+            "static func load(", "validated: ValidatedPreviewAsset", "device: MTLDevice",
+            "texture3DDescriptor", ".rgba32Float", "storageModeShared", "blit.copy(",
+            "addCompletedHandler", "commands.status == .completed",
+        ]:
+            self.assertIn(token, asset)
+        self.assertNotIn("JSONSerialization", asset)
+
+        preview = (HERE / "Sources/Preview/CameraPreviewModel.swift").read_text(encoding="utf-8")
+        for token in [
+            "struct BundlePreviewAssetPreparer", "let store: RecipeStore",
+            "store.validatedPreview(recipeID: recipeID)",
+            "PreviewAsset.load(validated: validated, device: device)",
+            "generation &+= 1", "self.generation == expected", "activeAsset?.recipeID",
+        ]:
+            self.assertIn(token, preview)
+
+        engine = (HERE / "Sources/Engine/EngineClient.swift").read_text(encoding="utf-8")
+        self.assertIn("private let recipeStore: RecipeStore", engine)
+        self.assertIn(
+            "recipeStore.wire(recipeID: source.recipeID, settings: source.settings, grainSeed: source.grainSeed)",
+            engine,
+        )
+        self.assertIn("spk_open_device(engine, &image, wire, &openReply)", engine)
+        self.assertIn('spk_render(session, "full", &result)', engine)
+        engine_tests = (HERE / "Tests/EngineClientTests.swift").read_text(encoding="utf-8")
+        for token in [
+            'FixtureSources.make(url: fixture, recipeID: "original.portrait_400")',
+            'wire["film_stock"] as? String, "kodak_portra_400"',
+            'wire["print_stock"] as? String, "kodak_portra_endura"',
+            'XCTAssertEqual(wire.count, 26)', 'XCTAssertNil(wire["lut_mode"])',
+        ]:
+            self.assertIn(token, engine_tests)
+
+        app = (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8")
+        self.assertIn("let recipeStore = try RecipeStore(bundle: .main)", app)
+        self.assertIn("EngineClient(bundle: .main, recipeStore: recipeStore)", app)
+        self.assertIn("recipeStore: recipeStore", app)
+        self.assertIn("previewModel.select(recipeStore.defaultRecipeID)", app)
+
+        source = (HERE / "Sources/Camera/CapturedSource.swift").read_text(encoding="utf-8")
+        for token in [
+            "let recipeID: String", "decodeIfPresent(String.self, forKey: .recipeID)",
+            "original.daylight_250d",
+        ]:
+            self.assertIn(token, source)
+        self.assertNotIn("schemaVersion", source)
+
+        tests = (HERE / "Tests/RecipeStoreTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testFixedCatalogOrderAndDisplayNamesWithSpaces", "testUnknownRecipeIDFailsWithoutExternalLookup",
+            "testEveryRecipeWireKeeps26FieldsAndOnlyDynamicOverrides",
+            "testMaterialSHATamperingFailsStoreInitialization",
+            "testRecipeAndLUTSHATamperingFailValidatedPreview", "431244",
+            "日光 250D", "人像 400", "灯光 500T",
+        ]:
+            self.assertIn(token, tests)
+        captured_tests = (HERE / "Tests/CapturedSourceTests.swift").read_text(encoding="utf-8")
+        self.assertIn("testLegacySourceWithoutRecipeIDDecodesAsHistoricalDaylight", captured_tests)
 
 
 if __name__ == "__main__":

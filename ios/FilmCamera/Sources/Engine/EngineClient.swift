@@ -5,6 +5,7 @@ import Metal
 final class EngineClient: CaptureRendering, @unchecked Sendable {
     private let engine: OpaquePointer
     private let device: MTLDevice
+    private let recipeStore: RecipeStore
     private let decoder: PhotoDecoder
     private let transformer: OutputTransformer
     private let work = DispatchQueue(label: "org.spektralab.ios.FilmCamera.engine", qos: .userInitiated)
@@ -15,11 +16,19 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
 #if DEBUG
     var operationRegisteredForTesting: (@Sendable () -> Void)?
     var engineWorkStartedForTesting: (@Sendable () -> Void)?
+    var wireCreatedForTesting: (@Sendable (String, String) -> Void)?
     var engineRenderStartedForTesting: (@Sendable () -> Void)?
     var outputTransformFinishedForTesting: (@Sendable () -> Void)?
 #endif
 
-    init(bundle: Bundle = .main) throws {
+    init(bundle: Bundle = .main, recipeStore: RecipeStore? = nil) throws {
+        let resolvedStore: RecipeStore
+        if let recipeStore {
+            resolvedStore = recipeStore
+        } else {
+            resolvedStore = try RecipeStore(bundle: bundle)
+        }
+        self.recipeStore = resolvedStore
         let resources = bundle.resourceURL!.appendingPathComponent("EngineResources")
         guard FileManager.default.fileExists(atPath: resources.appendingPathComponent("spektralab.metallib").path),
               let device = MTLCreateSystemDefaultDevice() else {
@@ -86,7 +95,10 @@ final class EngineClient: CaptureRendering, @unchecked Sendable {
         do {
             try throwIfCancelled(operation)
             decoded = try decoder.decode(source.url, cancelled: { self.isCancelled(operation) })
-            let wire = try Daylight250D.wire(settings: source.settings, grainSeed: source.grainSeed)
+            let wire = try recipeStore.wire(recipeID: source.recipeID, settings: source.settings, grainSeed: source.grainSeed)
+#if DEBUG
+            wireCreatedForTesting?(source.recipeID, wire)
+#endif
             var image = spk_device_image(
                 buffer: Unmanaged.passUnretained(decoded!.buffer).toOpaque(),
                 width: UInt32(decoded!.size.width), height: UInt32(decoded!.size.height), channels: 4)

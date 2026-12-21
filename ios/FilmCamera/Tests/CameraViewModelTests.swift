@@ -137,7 +137,7 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
 private struct ImmediatePreviewAssetPreparer: PreviewAssetPreparing {
     let asset: PreviewAsset
 
-    func load(recipeID: String, bundle: Bundle) async throws -> PreviewAsset {
+    func load(recipeID: String) async throws -> PreviewAsset {
         asset
     }
 }
@@ -394,14 +394,19 @@ final class CameraViewModelTests: XCTestCase {
         try await model.shutter(orientation: .portrait)
         await coordinator.drainForTesting()
         let firstSeed = try XCTUnwrap(camera.capturedSeeds.first)
-        let wireBeforeQuality = try Daylight250D.wire(settings: settingsBefore, grainSeed: firstSeed)
+        let recipeStore = try RecipeStore(bundle: .main)
+        let wireBeforeQuality = try recipeStore.wire(
+            recipeID: "original.daylight_250d", settings: settingsBefore, grainSeed: firstSeed
+        )
 
         let critical = PreviewQualityPolicy.resolve(thermalState: .critical, memoryWarning: false)
         let criticalUniforms = PreviewUniforms.make(settings: settings.settings, quality: critical, seed: 250003)
         XCTAssertEqual(criticalUniforms.flags & 0b11, 0)
         XCTAssertEqual(critical.drawableScale, 0.60)
         XCTAssertEqual(settings.settings, settingsBefore)
-        let wireAfterQuality = try Daylight250D.wire(settings: settings.settings, grainSeed: firstSeed)
+        let wireAfterQuality = try recipeStore.wire(
+            recipeID: "original.daylight_250d", settings: settings.settings, grainSeed: firstSeed
+        )
         XCTAssertEqual(wireBeforeQuality, wireAfterQuality)
 
         try await model.shutter(orientation: .portrait)

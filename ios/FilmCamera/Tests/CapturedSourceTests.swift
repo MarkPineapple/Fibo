@@ -54,10 +54,39 @@ final class CapturedSourceTests: XCTestCase {
                                      codec: "heic", width: 4032, height: 3024)
         XCTAssertEqual(try Data(contentsOf: source.url), Data([1, 2, 3]))
         XCTAssertEqual(source.settings, settings)
+        XCTAssertEqual(source.recipeID, "original.daylight_250d")
         XCTAssertEqual(source.grainSeed, 77)
         XCTAssertEqual(source.url.pathExtension, "heic")
         XCTAssertTrue(CapturedSource.is12MP(width: 4032, height: 3024))
         XCTAssertTrue(CapturedSource.is12MP(width: 3024, height: 4032))
         XCTAssertFalse(CapturedSource.is12MP(width: 8064, height: 6048))
+    }
+
+    func testLegacySourceWithoutRecipeIDDecodesAsHistoricalDaylight() throws {
+        let current = CapturedSource(
+            id: UUID(),
+            url: URL(fileURLWithPath: "/tmp/legacy.heic"),
+            settings: CaptureSettings(exposureCompensationEV: 0.5, grainEnabled: false, halationEnabled: true),
+            recipeID: "original.portrait_400",
+            grainSeed: 77,
+            codec: "heic",
+            width: 4032,
+            height: 3024,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let encoded = try JSONEncoder().encode(current)
+        var object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        )
+        XCTAssertEqual(object["recipeID"] as? String, "original.portrait_400")
+        object.removeValue(forKey: "recipeID")
+        let legacy = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+
+        let decoded = try JSONDecoder().decode(CapturedSource.self, from: legacy)
+
+        XCTAssertEqual(decoded.recipeID, "original.daylight_250d")
+        XCTAssertEqual(decoded.id, current.id)
+        XCTAssertEqual(decoded.settings, current.settings)
+        XCTAssertEqual(decoded.grainSeed, 77)
     }
 }
