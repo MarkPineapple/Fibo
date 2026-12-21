@@ -39,9 +39,12 @@ def synthetic_render(frame: np.ndarray) -> np.ndarray:
 
 
 class FakeSession:
-    def __init__(self, engine, frame):
+    def __init__(self, engine, frame, delta):
         self.engine = engine
         self.frame = frame
+        self.reply = {"params": copy.deepcopy(delta)}
+        if engine.bad_params:
+            self.reply["params"]["output_color_space"] = "wrong-space"
 
     def __enter__(self):
         return self
@@ -61,8 +64,9 @@ class FakeSession:
 class FakeEngine:
     build_info = "fake-shipping-build"
 
-    def __init__(self, bad_direct=False):
+    def __init__(self, bad_direct=False, bad_params=False):
         self.bad_direct = bad_direct
+        self.bad_params = bad_params
         self.opened = []
         self.tiers = []
 
@@ -74,7 +78,7 @@ class FakeEngine:
 
     def open(self, frame, delta):
         self.opened.append((frame.copy(), copy.deepcopy(delta)))
-        return FakeSession(self, frame)
+        return FakeSession(self, frame, delta)
 
 
 class PreviewBakeTests(unittest.TestCase):
@@ -133,6 +137,19 @@ class PreviewBakeTests(unittest.TestCase):
         })
         self.assertEqual(expected, bake.bake_delta(recipe))
         self.assertEqual(original, recipe)
+
+    def test_render_full_requires_full_rgba_and_resolved_params(self):
+        recipe = bake.load_recipe(RECIPE)
+        atlas = bake.make_atlas(33)
+        engine = FakeEngine()
+        rgba, resolved = bake.render_full(engine, atlas, bake.bake_delta(recipe))
+        self.assertEqual((33, 1089, 4), rgba.shape)
+        self.assertEqual(["full"], engine.tiers)
+        self.assertEqual("kodak_vision3_250d", resolved["film_stock"])
+        self.assertEqual("Display P3", resolved["input_color_space"])
+        self.assertIs(True, resolved["input_cctf_decoding"])
+        with self.assertRaisesRegex(ValueError, "output_color_space"):
+            bake.render_full(FakeEngine(bad_params=True), atlas, bake.bake_delta(recipe))
 
     def test_recipe_hash_uses_canonical_raw_bytes(self):
         recipe = bake.load_recipe(RECIPE)

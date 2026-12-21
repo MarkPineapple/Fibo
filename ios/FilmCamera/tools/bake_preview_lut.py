@@ -67,6 +67,40 @@ def bake_delta(recipe: dict) -> dict:
     return delta
 
 
+def render_full(engine, frame: np.ndarray, delta: dict) -> tuple[np.ndarray, dict]:
+    """Render one frame at full tier and verify the resolved session contract."""
+    frame = np.ascontiguousarray(frame, dtype=np.float32)
+    with engine.open(frame, delta) as session:
+        try:
+            params = session.reply["params"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("full render session reply lacks params") from exc
+        if not isinstance(params, dict):
+            raise ValueError("full render session params must be an object")
+        for key in (
+            "film_stock", "print_stock", "input_color_space",
+            "input_cctf_decoding", "output_color_space",
+            "output_cctf_encoding", "grain_seed",
+        ):
+            if key not in delta:
+                raise ValueError(f"full render delta lacks resolved parameter: {key}")
+            if params.get(key) != delta[key]:
+                raise ValueError(
+                    f"resolved params mismatch for {key}: {params.get(key)!r} != {delta[key]!r}")
+        rgba, _ = session.render("full")
+
+    rgba = np.asarray(rgba)
+    expected_shape = (*frame.shape[:2], 4)
+    if rgba.shape != expected_shape:
+        raise ValueError(
+            f"full render must be RGBA with shape {expected_shape}, got {rgba.shape}")
+    if not np.all(rgba[..., 3] == 65535):
+        raise ValueError("full render contains a non-opaque pixel")
+    if not np.isfinite(rgba[..., :3]).all():
+        raise ValueError("full render RGB contains NaN or Inf; values must be finite")
+    return rgba, dict(params)
+
+
 def atlas_to_lut(rgba: np.ndarray, size: int) -> np.ndarray:
     if rgba.shape != (size, size * size, 4):
         raise ValueError(f"unexpected atlas result: {rgba.shape}")

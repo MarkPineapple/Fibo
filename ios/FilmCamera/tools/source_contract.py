@@ -841,6 +841,28 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotIn("Task.sleep", tests)
 
 
+    def test_task2_strict_recipe_validation_and_real_benchmark_contract(self):
+        path = HERE / "tools/validate_recipes.py"
+        self.assertTrue(path.is_file(), f"missing strict recipe validator: {path}")
+        text = path.read_text(encoding="utf-8")
+        for token in [
+            "def check(", "def benchmark(", "def validate_profile(",
+            "def validate_minilab(", "PROFILE_NULL_WHITELIST", "fnv1a64",
+            "materials.check_lock", "bake.check_assets", "bake.render_full",
+            "from spk_ctypes import Engine", 'report.json', "allow_nan=False",
+            "431244", "3295528",
+        ]:
+            self.assertIn(token, text)
+        check_body = text[text.index("def check("):text.index("def benchmark_recipe(")]
+        self.assertNotIn("spk_ctypes", check_body)
+        for forbidden in ['session.render("live")', 'session.render("preview")',
+                          "makeIdentity", "identity_lut"]:
+            self.assertNotIn(forbidden, text)
+        baker = (HERE / "tools/bake_preview_lut.py").read_text(encoding="utf-8")
+        self.assertIn("def render_full(", baker)
+        self.assertIn('session.render("full")', baker)
+        self.assertIn('session.reply["params"]', baker)
+
     def test_preview_asset_revision_corruption_differs_from_current_recipe(self):
         recipe = json.loads(RECIPE.read_text(encoding="utf-8"))
         tests = (HERE / "Tests/PreviewAssetTests.swift").read_text(encoding="utf-8")
