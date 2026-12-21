@@ -334,6 +334,142 @@ final class CameraPreviewModelTests: XCTestCase {
         XCTAssertEqual(recorder.memoryWarningCount, 0)
     }
 
+    func testStaleRejectionDeliveryAfterActivateDoesNotChangeModel() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let spy = PreviewAssetPreparerSpy()
+        let (model, oldAsset) = try await makeReadyModel(device: device, spy: spy)
+        let newAsset = try makeAsset(device: device, recipeID: "test.B", seed: 2)
+        let renderer = try MetalPreviewRenderer(device: device)
+        connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
+        renderer.activate(oldAsset)
+        let failedGeneration = renderer.currentGenerationForTesting()
+        renderer.simulateCommandFailureForTesting(reason: "stale after activate", generation: failedGeneration)
+        let staleToken = renderer.currentRejectionTokenForTesting()
+
+        renderer.activate(newAsset)
+        renderer.rejectionHandler?(staleToken, "stale after activate")
+
+        XCTAssertEqual(model.status, .ready(recipeID: "test.A"))
+        XCTAssertFalse(model.showsNativePreview)
+    }
+
+    func testStaleRejectionDeliveryAfterRecoveryDoesNotChangeModel() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let spy = PreviewAssetPreparerSpy()
+        let (model, asset) = try await makeReadyModel(device: device, spy: spy)
+        let renderer = try MetalPreviewRenderer(device: device)
+        connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
+        renderer.activate(asset)
+        let failedGeneration = renderer.currentGenerationForTesting()
+        renderer.simulateCommandFailureForTesting(reason: "stale after recovery", generation: failedGeneration)
+        let staleToken = renderer.currentRejectionTokenForTesting()
+
+        renderer.simulateValidFrameForTesting()
+        renderer.rejectionHandler?(staleToken, "stale after recovery")
+
+        XCTAssertEqual(model.status, .ready(recipeID: "test.A"))
+        XCTAssertFalse(model.showsNativePreview)
+    }
+
+    func testStaleRecoveryDeliveryAfterNewRejectionDoesNotRecoverModel() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let spy = PreviewAssetPreparerSpy()
+        let (model, asset) = try await makeReadyModel(device: device, spy: spy)
+        let renderer = try MetalPreviewRenderer(device: device)
+        connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
+        renderer.activate(asset)
+        renderer.rejectPreviewFrame(reason: "old rejection")
+        let oldRejectionToken = renderer.currentRejectionTokenForTesting()
+        renderer.rejectionHandler?(oldRejectionToken, "old rejection")
+        renderer.simulateValidFrameForTesting()
+        let staleRecoveryToken = renderer.currentRejectionTokenForTesting()
+
+        renderer.rejectPreviewFrame(reason: "new rejection")
+        let newRejectionToken = renderer.currentRejectionTokenForTesting()
+        renderer.rejectionHandler?(newRejectionToken, "new rejection")
+        renderer.validFrameHandler?(staleRecoveryToken)
+
+        XCTAssertEqual(model.status, .nativeFallback(reason: "new rejection"))
+        XCTAssertTrue(model.showsNativePreview)
+        XCTAssertFalse(renderer.isRenderingEnabledForTesting)
+    }
+
+    func testInactiveSwiftUIUpdateCannotEnableRenderer() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let spy = PreviewAssetPreparerSpy()
+        let (model, asset) = try await makeReadyModel(device: device, spy: spy)
+        let renderer = try MetalPreviewRenderer(device: device)
+        let view = MetalCameraPreviewView(frame: .zero, device: nil)
+        renderer.activate(asset)
+        renderer.setRenderingEnabled(true)
+        model.inactive()
+        let inactivePreview = MetalCameraPreview(
+            renderer: renderer,
+            asset: asset,
+            uniforms: PreviewUniforms.make(settings: CaptureSettings(), quality: model.quality, seed: asset.previewSeed),
+            quality: model.quality,
+            renderingEnabled: model.metalRendererEnabled,
+            orientationSource: CameraPreviewOrientationSource()
+        )
+
+        inactivePreview.synchronize(view)
+
+        XCTAssertFalse(renderer.isRenderingEnabledForTesting)
+        XCTAssertTrue(model.isForeground)
+        XCTAssertNil(model.foreground())
+        let activePreview = MetalCameraPreview(
+            renderer: renderer,
+            asset: asset,
+            uniforms: PreviewUniforms.make(settings: CaptureSettings(), quality: model.quality, seed: asset.previewSeed),
+            quality: model.quality,
+            renderingEnabled: model.metalRendererEnabled,
+            orientationSource: CameraPreviewOrientationSource()
+        )
+        activePreview.synchronize(view)
+        XCTAssertTrue(renderer.isRenderingEnabledForTesting)
+        let count = await spy.loadCount("test.A")
+        XCTAssertEqual(count, 1)
+    }
+
+    func testInactiveValidRecoveryCannotEnableRenderer() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let spy = PreviewAssetPreparerSpy()
+        let (model, asset) = try await makeReadyModel(device: device, spy: spy)
+        let renderer = try MetalPreviewRenderer(device: device)
+        connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
+        renderer.activate(asset)
+        renderer.rejectPreviewFrame(reason: "rejected before inactive")
+        let rejectionToken = renderer.currentRejectionTokenForTesting()
+        renderer.rejectionHandler?(rejectionToken, "rejected before inactive")
+        model.inactive()
+        renderer.simulateValidFrameForTesting()
+        let recoveryToken = renderer.currentRejectionTokenForTesting()
+
+        renderer.validFrameHandler?(recoveryToken)
+
+        XCTAssertEqual(model.status, .ready(recipeID: "test.A"))
+        XCTAssertFalse(model.showsNativePreview)
+        XCTAssertTrue(model.isForeground)
+        XCTAssertFalse(model.metalRendererEnabled)
+        XCTAssertFalse(renderer.isRenderingEnabledForTesting)
+        XCTAssertNil(model.foreground())
+        XCTAssertTrue(model.metalRendererEnabled)
+    }
+
+    private func makeReadyModel(
+        device: MTLDevice,
+        spy: PreviewAssetPreparerSpy,
+        recipeID: String = "test.A"
+    ) async throws -> (CameraPreviewModel, PreviewAsset) {
+        let model = CameraPreviewModel(preparer: spy, notificationCenter: NotificationCenter())
+        let asset = try makeAsset(device: device, recipeID: recipeID, seed: 1)
+        let task = model.select(recipeID)
+        await spy.waitForRequest(recipeID)
+        await spy.finish(recipeID, with: asset)
+        await task.value
+        return (model, asset)
+    }
+
     private func makeAsset(device: MTLDevice, recipeID: String, seed: UInt32) throws -> PreviewAsset {
         let descriptor = MTLTextureDescriptor.texture3DDescriptor(
             pixelFormat: .rgba32Float,

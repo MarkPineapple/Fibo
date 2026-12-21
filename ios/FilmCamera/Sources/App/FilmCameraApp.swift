@@ -21,12 +21,17 @@ final class CameraPhaseController {
 
     func update(_ phase: ScenePhase) {
         latestPhase = phase
-        guard let model else { return }
-        // Disable drawing on the scene callback itself, before an async camera stop can wait.
-        if phase == .background, let previewModel { previewModel.background() }
-        if phase == .background || phase == .inactive, let renderer {
-            renderer.setRenderingEnabled(false)
+        switch phase {
+        case .background:
+            enterBackground()
+        case .inactive:
+            enterInactive()
+        case .active:
+            break
+        @unknown default:
+            enterInactive()
         }
+        guard let model else { return }
         let previous = phaseTail
         let task = Task { [weak self] in
             await previous?.value
@@ -39,17 +44,23 @@ final class CameraPhaseController {
     private func apply(_ phase: ScenePhase, to model: CameraViewModel) async {
         switch phase {
         case .background:
-            if let previewModel { previewModel.background() }
-            if let renderer { renderer.setRenderingEnabled(false) }
+            enterBackground()
             await model.background()
+            guard latestPhase == .background else { return }
+            synchronizeRendering()
+        case .inactive:
+            enterInactive()
         case .active:
+            guard latestPhase == .active else { return }
             if let previewModel { previewModel.foreground() }
             await model.foreground()
-            if let renderer {
-                renderer.setRenderingEnabled(previewModel?.metalRendererEnabled ?? false)
+            guard latestPhase == .active else {
+                synchronizeRendering()
+                return
             }
-        default:
-            if let renderer { renderer.setRenderingEnabled(false) }
+            synchronizeRendering()
+        @unknown default:
+            enterInactive()
         }
     }
 
@@ -62,21 +73,73 @@ final class CameraPhaseController {
         self.model = model
         self.previewModel = previewModel
         self.renderer = renderer
+        renderer?.setRenderingEnabled(false)
         switch latestPhase {
         case .active:
             if let previewModel { previewModel.foreground() }
             await model.start()
-            if let renderer {
-                renderer.setRenderingEnabled(previewModel?.metalRendererEnabled ?? false)
+            guard latestPhase == .active else {
+                synchronizeRendering()
+                return
             }
-        case .background, .inactive:
-            if let previewModel { previewModel.background() }
-            if let renderer { renderer.setRenderingEnabled(false) }
+            synchronizeRendering()
+        case .background:
+            enterBackground()
             await model.background()
+            guard latestPhase == .background else { return }
+            synchronizeRendering()
+        case .inactive:
+            enterInactive()
+            await model.background()
+            guard latestPhase == .inactive else { return }
+            synchronizeRendering()
         @unknown default:
-            if let previewModel { previewModel.background() }
-            if let renderer { renderer.setRenderingEnabled(false) }
+            enterBackground()
             await model.background()
+            guard latestPhase == .background else { return }
+            synchronizeRendering()
+        }
+    }
+
+    func synchronizeRendering() {
+        guard latestPhase == .active else {
+            renderer?.setRenderingEnabled(false)
+            return
+        }
+        renderer?.setRenderingEnabled(previewModel?.metalRendererEnabled ?? false)
+    }
+
+    private func enterInactive() {
+        if let previewModel { previewModel.inactive() }
+        synchronizeRendering()
+    }
+
+    private func enterBackground() {
+        if let previewModel { previewModel.background() }
+        synchronizeRendering()
+    }
+}
+
+@MainActor
+func connectPreviewInputCallbacks(
+    renderer: MetalPreviewRenderer,
+    previewModel: CameraPreviewModel
+) {
+    // Renderer delivers on the main queue. Validate and mutate in that same actor job.
+    renderer.rejectionHandler = { [weak previewModel, weak renderer] token, reason in
+        MainActor.assumeIsolated {
+            guard let previewModel, let renderer,
+                  renderer.isRejectionDeliveryCurrent(token: token, reason: reason) else { return }
+            previewModel.rejectInput(reason: reason)
+            renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
+        }
+    }
+    renderer.validFrameHandler = { [weak previewModel, weak renderer] token in
+        MainActor.assumeIsolated {
+            guard let previewModel, let renderer,
+                  renderer.isValidFrameDeliveryCurrent(token: token) else { return }
+            previewModel.recoverInput()
+            renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
         }
     }
 }
@@ -153,20 +216,7 @@ private struct CameraRootView: View {
                     renderer.flushTextureCache()
                 }
             )
-            renderer.rejectionHandler = { [weak previewModel, weak renderer] reason in
-                Task { @MainActor in
-                    guard let previewModel, let renderer else { return }
-                    previewModel.rejectInput(reason: reason)
-                    renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
-                }
-            }
-            renderer.validFrameHandler = { [weak previewModel, weak renderer] in
-                Task { @MainActor in
-                    guard let previewModel, let renderer else { return }
-                    previewModel.recoverInput()
-                    renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
-                }
-            }
+            connectPreviewInputCallbacks(renderer: renderer, previewModel: previewModel)
             camera.previewSink = renderer
             renderer.update(quality: previewModel.quality)
             renderer.setRenderingEnabled(previewModel.metalRendererEnabled)

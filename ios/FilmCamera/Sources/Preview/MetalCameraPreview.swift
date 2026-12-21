@@ -74,23 +74,23 @@ struct MetalCameraPreview: UIViewRepresentable {
 
     func makeUIView(context: Context) -> MetalCameraPreviewView {
         let view = MetalCameraPreviewView(frame: .zero, device: nil)
-        renderer.attach(to: view)
-        renderer.activate(asset)
-        renderer.update(uniforms: uniforms)
-        renderer.update(quality: quality)
-        renderer.setRenderingEnabled(renderingEnabled)
+        synchronize(view)
         orientationSource.attach(to: view)
         view.syncInterfaceOrientation()
         return view
     }
 
     func updateUIView(_ uiView: MetalCameraPreviewView, context: Context) {
-        renderer.attach(to: uiView)
+        synchronize(uiView)
+        orientationSource.attach(to: uiView)
+        uiView.syncInterfaceOrientation()
+    }
+
+    func synchronize(_ view: MetalCameraPreviewView) {
+        renderer.attach(to: view)
         renderer.activate(asset)
         renderer.update(uniforms: uniforms)
         renderer.update(quality: quality)
         renderer.setRenderingEnabled(renderingEnabled)
-        orientationSource.attach(to: uiView)
-        uiView.syncInterfaceOrientation()
     }
 }

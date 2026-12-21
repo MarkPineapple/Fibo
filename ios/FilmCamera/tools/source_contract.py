@@ -649,9 +649,9 @@ class SourceContractTests(unittest.TestCase):
         app = (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8")
         for token in [
             "camera.previewSink = renderer", "renderer.rejectionHandler", "renderer.validFrameHandler",
-            "Task { @MainActor in", "previewModel.select(Daylight250D.id)",
+            "MainActor.assumeIsolated", "previewModel.select(Daylight250D.id)",
             "previewModel.background()", "previewModel.foreground()",
-            "renderer.setRenderingEnabled(false)", "renderer.flushTextureCache()",
+            "renderer?.setRenderingEnabled(false)", "renderer.flushTextureCache()",
         ]:
             self.assertIn(token, app)
         screen = (HERE / "Sources/UI/CameraScreen.swift").read_text(encoding="utf-8")
@@ -677,6 +677,45 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("Int.random(in: 1...Int(Int32.max))", camera)
         self.assertNotIn("previewSeed", camera + recipe + engine)
         self.assertIn('spk_render(session, "full"', engine)
+
+    def test_task7_review2_final_delivery_validation_and_inactive_gate(self):
+        model = (HERE / "Sources/Preview/CameraPreviewModel.swift").read_text(encoding="utf-8")
+        for token in [
+            "private var sceneDrawingAllowed = true", "sceneDrawingAllowed && isForeground && !showsNativePreview",
+            "func inactive()", "sceneDrawingAllowed = false", "sceneDrawingAllowed = true",
+        ]:
+            self.assertIn(token, model)
+        renderer = (HERE / "Sources/Preview/MetalPreviewRenderer.swift").read_text(encoding="utf-8")
+        for token in [
+            "var rejectionHandler: (@Sendable (UInt64, String) -> Void)?",
+            "var validFrameHandler: (@Sendable (UInt64) -> Void)?",
+            "func isRejectionDeliveryCurrent(token: UInt64, reason: String) -> Bool",
+            "func isValidFrameDeliveryCurrent(token: UInt64) -> Bool",
+            "delivery.handler(delivery.token, delivery.reason)", "handler(token)",
+        ]:
+            self.assertIn(token, renderer)
+        app = (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8")
+        for token in [
+            "func connectPreviewInputCallbacks", "MainActor.assumeIsolated",
+            "renderer.isRejectionDeliveryCurrent(token: token, reason: reason)",
+            "renderer.isValidFrameDeliveryCurrent(token: token)",
+            "previewModel.inactive()", "func synchronizeRendering()", "guard latestPhase == .active",
+        ]:
+            self.assertIn(token, app)
+        callback = app[app.index("func connectPreviewInputCallbacks"):]
+        callback = callback[:callback.index("@MainActor\nprivate struct CameraRootView")]
+        self.assertNotIn("Task { @MainActor in", callback)
+        model_tests = (HERE / "Tests/CameraPreviewModelTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testStaleRejectionDeliveryAfterActivateDoesNotChangeModel",
+            "testStaleRejectionDeliveryAfterRecoveryDoesNotChangeModel",
+            "testStaleRecoveryDeliveryAfterNewRejectionDoesNotRecoverModel",
+            "testInactiveSwiftUIUpdateCannotEnableRenderer",
+            "testInactiveValidRecoveryCannotEnableRenderer",
+        ]:
+            self.assertIn(token, model_tests)
+        camera_tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+        self.assertIn("testDelayedStartFinishingInInactiveCannotEnablePreview", camera_tests)
 
 
 if __name__ == "__main__":

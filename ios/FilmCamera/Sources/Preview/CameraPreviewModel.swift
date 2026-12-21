@@ -47,7 +47,7 @@ final class CameraPreviewModel {
     }
 
     var metalRendererEnabled: Bool {
-        isForeground && !showsNativePreview
+        sceneDrawingAllowed && isForeground && !showsNativePreview
     }
 
     var previewMessage: String {
@@ -73,6 +73,7 @@ final class CameraPreviewModel {
     private var inputRejection: String?
     private var generation: UInt64 = 0
     private var needsForegroundReload = false
+    private var sceneDrawingAllowed = true
     private var memoryWarning = false
 
     @ObservationIgnored private let preparer: any PreviewAssetPreparing
@@ -174,7 +175,12 @@ final class CameraPreviewModel {
         }
     }
 
+    func inactive() {
+        sceneDrawingAllowed = false
+    }
+
     func background() {
+        sceneDrawingAllowed = false
         guard isForeground else { return }
         isForeground = false
         needsForegroundReload = true
@@ -183,6 +189,7 @@ final class CameraPreviewModel {
 
     @discardableResult
     func foreground() -> Task<Void, Never>? {
+        sceneDrawingAllowed = true
         guard !isForeground else { return nil }
         isForeground = true
         guard needsForegroundReload else { return nil }

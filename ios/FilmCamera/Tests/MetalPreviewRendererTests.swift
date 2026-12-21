@@ -328,7 +328,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let newFrame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0, 1, 0) }
         let unexpected = expectation(description: "stale command rejection")
         unexpected.isInverted = true
-        renderer.rejectionHandler = { _ in unexpected.fulfill() }
+        renderer.rejectionHandler = { _, _ in unexpected.fulfill() }
 
         renderer.activate(oldAsset)
         renderer.consume(oldFrame)
@@ -357,7 +357,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let failedGeneration = renderer.currentGenerationForTesting()
         let unexpected = expectation(description: "stale rejection after activation")
         unexpected.isInverted = true
-        renderer.rejectionHandler = { _ in unexpected.fulfill() }
+        renderer.rejectionHandler = { _, _ in unexpected.fulfill() }
 
         renderer.simulateCommandFailureForTesting(
             reason: "queued before activation", generation: failedGeneration
@@ -381,7 +381,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let failedGeneration = renderer.currentGenerationForTesting()
         let unexpected = expectation(description: "stale rejection after new frame")
         unexpected.isInverted = true
-        renderer.rejectionHandler = { _ in unexpected.fulfill() }
+        renderer.rejectionHandler = { _, _ in unexpected.fulfill() }
 
         renderer.simulateCommandFailureForTesting(
             reason: "queued before new frame", generation: failedGeneration
@@ -406,7 +406,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let received = expectation(description: "exactly one current F rejection")
         received.expectedFulfillmentCount = 1
         received.assertForOverFulfill = true
-        renderer.rejectionHandler = { reason in
+        renderer.rejectionHandler = { _, reason in
             XCTAssertEqual(reason, "F")
             received.fulfill()
         }
@@ -436,7 +436,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let old = expectation(description: "superseded rejection")
         old.isInverted = true
         let current = expectation(description: "current rejection")
-        renderer.rejectionHandler = { reason in
+        renderer.rejectionHandler = { _, reason in
             if reason == "old queued rejection" {
                 old.fulfill()
             } else if reason == "current rejection" {
@@ -464,7 +464,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let received = expectation(description: "one deduplicated rejection")
         received.expectedFulfillmentCount = 1
         received.assertForOverFulfill = true
-        renderer.rejectionHandler = { reason in
+        renderer.rejectionHandler = { _, reason in
             XCTAssertEqual(reason, "injected command failure")
             renderer.update(uniforms: PreviewUniforms(
                 exposureEV: 0.5, grainStrength: 0, halationStrength: 0,
@@ -555,7 +555,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let recovered = expectation(description: "one main-thread valid-frame recovery")
         let unexpected = expectation(description: "stale or duplicate valid-frame recovery")
         unexpected.isInverted = true
-        renderer.validFrameHandler = {
+        renderer.validFrameHandler = { _ in
             XCTAssertTrue(Thread.isMainThread)
             recoveryCount += 1
             if recoveryCount == 1 {

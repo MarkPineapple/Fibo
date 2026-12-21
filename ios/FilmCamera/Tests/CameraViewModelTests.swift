@@ -1,4 +1,5 @@
 import AVFoundation
+import Metal
 import SwiftUI
 import XCTest
 @testable import FilmCamera
@@ -128,6 +129,14 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
     }
 }
 
+private struct ImmediatePreviewAssetPreparer: PreviewAssetPreparing {
+    let asset: PreviewAsset
+
+    func load(recipeID: String, bundle: Bundle) async throws -> PreviewAsset {
+        asset
+    }
+}
+
 @MainActor
 final class CameraViewModelTests: XCTestCase {
     func testShutterSnapshotsCurrentSettingsAndBackgroundCancels() async throws {
@@ -230,6 +239,65 @@ final class CameraViewModelTests: XCTestCase {
         XCTAssertFalse(model.ready)
         XCTAssertEqual(camera.startCount, 1)
         XCTAssertGreaterThanOrEqual(camera.stopCount, 1)
+    }
+
+    func testDelayedStartFinishingInInactiveCannotEnablePreview() async throws {
+        let suite = "FilmCameraTests.Settings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = temporaryJobRoot()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let descriptor = MTLTextureDescriptor.texture3DDescriptor(
+            pixelFormat: .rgba32Float,
+            width: 1,
+            height: 1,
+            depth: 1,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead]
+        descriptor.storageMode = .shared
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let asset = PreviewAsset(
+            recipeID: "test.phase",
+            previewSeed: 1,
+            grainStrength: 0,
+            halationStrength: 0,
+            halationThreshold: 0,
+            halationRadius: 0,
+            lutTexture: texture
+        )
+        let previewModel = CameraPreviewModel(preparer: ImmediatePreviewAssetPreparer(asset: asset))
+        await previewModel.select(asset.recipeID).value
+        let renderer = try MetalPreviewRenderer(device: device)
+        renderer.setRenderingEnabled(false)
+        let camera = CameraDrivingSpy(holdStart: true)
+        let coordinator = RenderCoordinator(
+            store: JobStore(root: root),
+            processor: ProcessingSpy(),
+            memory: MemoryPolicySpy(allowed: true)
+        )
+        let model = CameraViewModel(
+            settings: SettingsStore(defaults: defaults),
+            camera: camera,
+            coordinator: coordinator
+        )
+        let phases = CameraPhaseController()
+        let attach = Task {
+            await phases.attach(model, previewModel: previewModel, renderer: renderer)
+        }
+        await camera.waitUntilStartCalled()
+
+        phases.update(.inactive)
+        camera.releaseStart()
+        await attach.value
+
+        XCTAssertFalse(previewModel.metalRendererEnabled)
+        XCTAssertTrue(previewModel.isForeground)
+        XCTAssertFalse(renderer.isRenderingEnabledForTesting)
+        await model.background()
     }
 
     func testInactiveActiveDuringRenderKeepsSingleAsset() async throws {

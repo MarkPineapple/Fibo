@@ -66,7 +66,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private struct RejectionDelivery {
         let token: UInt64
         let reason: String
-        let handler: @Sendable (String) -> Void
+        let handler: @Sendable (UInt64, String) -> Void
     }
 
     private let device: MTLDevice
@@ -84,10 +84,10 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private var lastRejection: String?
     private var rejectionToken: UInt64 = 0
     private var renderingEnabled = true
-    private var rejectionStorage: (@Sendable (String) -> Void)?
-    private var validFrameStorage: (@Sendable () -> Void)?
+    private var rejectionStorage: (@Sendable (UInt64, String) -> Void)?
+    private var validFrameStorage: (@Sendable (UInt64) -> Void)?
 
-    var rejectionHandler: (@Sendable (String) -> Void)? {
+    var rejectionHandler: (@Sendable (UInt64, String) -> Void)? {
         get {
             lock.lock()
             defer { lock.unlock() }
@@ -100,7 +100,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         }
     }
 
-    var validFrameHandler: (@Sendable () -> Void)? {
+    var validFrameHandler: (@Sendable (UInt64) -> Void)? {
         get {
             lock.lock()
             defer { lock.unlock() }
@@ -111,6 +111,18 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
             validFrameStorage = newValue
             lock.unlock()
         }
+    }
+
+    func isRejectionDeliveryCurrent(token: UInt64, reason: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return rejectionToken == token && lastRejection == reason
+    }
+
+    func isValidFrameDeliveryCurrent(token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return rejectionToken == token && lastRejection == nil
     }
 
     func setRenderingEnabled(_ enabled: Bool) {
@@ -300,7 +312,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
                 return
             }
             self.lock.unlock()
-            delivery.handler(delivery.reason)
+            delivery.handler(delivery.token, delivery.reason)
         }
     }
 
@@ -322,7 +334,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
                 return
             }
             self.lock.unlock()
-            handler()
+            handler(token)
         }
     }
 
@@ -613,6 +625,22 @@ extension MetalPreviewRenderer {
         lock.lock()
         defer { lock.unlock() }
         return latest != nil
+    }
+
+    func currentRejectionTokenForTesting() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return rejectionToken
+    }
+
+    var isRenderingEnabledForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return renderingEnabled
+    }
+
+    func simulateValidFrameForTesting() {
+        acceptValidFrame(nil)
     }
 
     func simulateCommandFailureForTesting(reason: String, generation: UInt64) {
