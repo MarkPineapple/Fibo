@@ -29,16 +29,27 @@ struct CaptureSettings: Codable, Equatable, Sendable {
 @MainActor
 final class SettingsStore {
     private(set) var settings: CaptureSettings
+    private(set) var selectedRecipeID: String
+    let recipeStore: RecipeStore
     private let defaults: UserDefaults
     private let key = "FilmCamera.captureSettings.v1"
+    private let selectionKey = "FilmCamera.selectedRecipe.v1"
 
-    init(defaults: UserDefaults) {
+    init(defaults: UserDefaults, recipeStore: RecipeStore) {
         self.defaults = defaults
+        self.recipeStore = recipeStore
         if let data = defaults.data(forKey: key),
            let saved = try? JSONDecoder().decode(CaptureSettings.self, from: data) {
             settings = saved
         } else {
             settings = CaptureSettings()
+        }
+        if let saved = defaults.string(forKey: selectionKey),
+           (try? recipeStore.recipe(id: saved)) != nil {
+            selectedRecipeID = saved
+        } else {
+            selectedRecipeID = recipeStore.defaultRecipeID
+            defaults.set(recipeStore.defaultRecipeID, forKey: selectionKey)
         }
     }
 
@@ -50,5 +61,11 @@ final class SettingsStore {
         if let data = try? JSONEncoder().encode(settings) {
             defaults.set(data, forKey: key)
         }
+    }
+
+    func selectRecipe(_ recipeID: String) throws {
+        _ = try recipeStore.recipe(id: recipeID)
+        selectedRecipeID = recipeID
+        defaults.set(recipeID, forKey: selectionKey)
     }
 }

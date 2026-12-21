@@ -72,23 +72,25 @@ final class RecipeAndSettingsTests: XCTestCase {
         let name = "FilmCameraTests.Settings.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
-        let first = SettingsStore(defaults: defaults)
+        let recipeStore = try RecipeStore(bundle: .main)
+        let first = SettingsStore(defaults: defaults, recipeStore: recipeStore)
         first.update(exposureCompensationEV: 9, grainEnabled: false, halationEnabled: false)
         XCTAssertEqual(first.settings.exposureCompensationEV, 2.0)
-        let second = SettingsStore(defaults: defaults)
+        let second = SettingsStore(defaults: defaults, recipeStore: recipeStore)
         XCTAssertEqual(second.settings, CaptureSettings(exposureCompensationEV: 2, grainEnabled: false, halationEnabled: false))
     }
 
     func testNonFiniteExposureDefaultsToZeroAndPersistsAfterUpdate() throws {
+        let recipeStore = try RecipeStore(bundle: .main)
         for value in [Double.nan, Double.infinity, -Double.infinity] {
             XCTAssertEqual(CaptureSettings(exposureCompensationEV: value).exposureCompensationEV, 0)
             let name = "FilmCameraTests.Settings.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
             defer { defaults.removePersistentDomain(forName: name) }
-            let first = SettingsStore(defaults: defaults)
+            let first = SettingsStore(defaults: defaults, recipeStore: recipeStore)
             first.update(exposureCompensationEV: value, grainEnabled: false, halationEnabled: false)
             XCTAssertEqual(first.settings.exposureCompensationEV, 0)
-            let second = SettingsStore(defaults: defaults)
+            let second = SettingsStore(defaults: defaults, recipeStore: recipeStore)
             XCTAssertEqual(second.settings, CaptureSettings(exposureCompensationEV: 0, grainEnabled: false, halationEnabled: false))
         }
     }
@@ -97,11 +99,58 @@ final class RecipeAndSettingsTests: XCTestCase {
         let name = "FilmCameraTests.Settings.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
-        let first = SettingsStore(defaults: defaults)
+        let recipeStore = try RecipeStore(bundle: .main)
+        let first = SettingsStore(defaults: defaults, recipeStore: recipeStore)
         first.update(exposureCompensationEV: -9, grainEnabled: false, halationEnabled: false)
         XCTAssertEqual(first.settings.exposureCompensationEV, -2.0)
-        let second = SettingsStore(defaults: defaults)
+        let second = SettingsStore(defaults: defaults, recipeStore: recipeStore)
         XCTAssertEqual(second.settings, CaptureSettings(exposureCompensationEV: -2, grainEnabled: false, halationEnabled: false))
+    }
+
+    func testSelectedRecipeDefaultsPersistsAcrossRebuildAndRepairsInvalidSavedID() throws {
+        let name = "FilmCameraTests.SelectedRecipe.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let recipeStore = try RecipeStore(bundle: .main)
+        let key = "FilmCamera.selectedRecipe.v1"
+        let first = SettingsStore(defaults: defaults, recipeStore: recipeStore)
+        XCTAssertEqual(first.selectedRecipeID, "original.daylight_250d")
+        XCTAssertEqual(defaults.string(forKey: key), "original.daylight_250d")
+
+        first.update(exposureCompensationEV: 1.25, grainEnabled: false, halationEnabled: true)
+        let settingsSnapshot = first.settings
+        try first.selectRecipe("original.portrait_400")
+        XCTAssertEqual(first.selectedRecipeID, "original.portrait_400")
+        XCTAssertEqual(defaults.string(forKey: key), "original.portrait_400")
+        let second = SettingsStore(defaults: defaults, recipeStore: recipeStore)
+        XCTAssertEqual(second.selectedRecipeID, "original.portrait_400")
+        XCTAssertEqual(second.settings, settingsSnapshot)
+
+        defaults.set("original.invalid_saved_recipe", forKey: key)
+        let repaired = SettingsStore(defaults: defaults, recipeStore: recipeStore)
+        XCTAssertEqual(repaired.selectedRecipeID, "original.daylight_250d")
+        XCTAssertEqual(defaults.string(forKey: key), "original.daylight_250d")
+        XCTAssertEqual(repaired.settings, settingsSnapshot)
+    }
+
+    func testUnknownSelectionThrowsWithoutChangingRecipeOrCaptureSettings() throws {
+        let name = "FilmCameraTests.SelectedRecipe.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let recipeStore = try RecipeStore(bundle: .main)
+        let settings = SettingsStore(defaults: defaults, recipeStore: recipeStore)
+        settings.update(exposureCompensationEV: -0.5, grainEnabled: false, halationEnabled: false)
+        let settingsSnapshot = settings.settings
+        let captureData = defaults.data(forKey: "FilmCamera.captureSettings.v1")
+        let unknown = "original.not_in_catalog"
+
+        XCTAssertThrowsError(try settings.selectRecipe(unknown)) { error in
+            XCTAssertEqual(String(describing: error), "未知 recipe ID：\(unknown)")
+        }
+        XCTAssertEqual(settings.selectedRecipeID, "original.daylight_250d")
+        XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.daylight_250d")
+        XCTAssertEqual(settings.settings, settingsSnapshot)
+        XCTAssertEqual(defaults.data(forKey: "FilmCamera.captureSettings.v1"), captureData)
     }
 
     func testQualityChangesOnlyPreviewUniformsAndFullWireIsUnaffected() throws {

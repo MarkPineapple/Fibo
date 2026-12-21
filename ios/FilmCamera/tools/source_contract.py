@@ -700,7 +700,7 @@ class SourceContractTests(unittest.TestCase):
             "struct CameraPreviewAssembly", "func assembleCameraPreview(",
             "rendererFactory:", "rendererUnavailableReason: unavailableReason",
             "camera.previewSink = renderer", "renderer.rejectionHandler", "renderer.validFrameHandler",
-            "MainActor.assumeIsolated", "previewModel.select(recipeStore.defaultRecipeID)",
+            "MainActor.assumeIsolated", "previewModel.select(settings.selectedRecipeID)",
             "previewModel.background()", "previewModel.foreground()",
             "renderer?.setRenderingEnabled(false)", "renderer?.flushTextureCache()",
             "renderer?.prepareForReload()",
@@ -709,10 +709,13 @@ class SourceContractTests(unittest.TestCase):
             self.assertIn(token, app)
         assembly = app[app.index("private func assembleCamera()"):]
         self.assertIn("let engine: EngineClient", assembly)
-        self.assertIn(
-            "let preview = assembleCameraPreview(device: engine.metalDevice, recipeStore: recipeStore)",
-            assembly,
-        )
+        for token in [
+            "let preview = assembleCameraPreview(",
+            "device: engine.metalDevice",
+            "recipeStore: recipeStore",
+            "selectedRecipeID: settings.selectedRecipeID",
+        ]:
+            self.assertIn(token, assembly)
         self.assertNotIn("try MetalPreviewRenderer", assembly)
         screen = (HERE / "Sources/UI/CameraScreen.swift").read_text(encoding="utf-8")
         for token in [
@@ -959,10 +962,10 @@ class SourceContractTests(unittest.TestCase):
             self.assertIn(token, engine_tests)
 
         app = (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8")
-        self.assertIn("let recipeStore = try RecipeStore(bundle: .main)", app)
+        self.assertIn("try RecipeStore(bundle: .main)", app)
         self.assertIn("EngineClient(bundle: .main, recipeStore: recipeStore)", app)
         self.assertIn("recipeStore: recipeStore", app)
-        self.assertIn("previewModel.select(recipeStore.defaultRecipeID)", app)
+        self.assertIn("previewModel.select(settings.selectedRecipeID)", app)
 
         source = (HERE / "Sources/Camera/CapturedSource.swift").read_text(encoding="utf-8")
         for token in [
@@ -1035,7 +1038,7 @@ class SourceContractTests(unittest.TestCase):
             "private let previewModel: CameraPreviewModel?",
             "previewModel: CameraPreviewModel? = nil", "func selectRecipe(_ recipeID: String)",
             "previewModel?.select(recipeID)", "let settingsSnapshot = settings.settings",
-            "let recipeSnapshot = previewModel?.requestedRecipeID ?? RecipeStore.historicalDaylightRecipeID",
+            "let recipeSnapshot = settings.selectedRecipeID",
             "let seed = Int.random(in: 1...Int(Int32.max))",
             "camera.capture(settings: settingsSnapshot, recipeID: recipeSnapshot, grainSeed: seed",
         ]:
@@ -1043,7 +1046,7 @@ class SourceContractTests(unittest.TestCase):
         shutter = model[model.index("func shutter(orientation:"):model.index("func background() async")]
         ordered = [
             "let settingsSnapshot = settings.settings",
-            "let recipeSnapshot = previewModel?.requestedRecipeID ?? RecipeStore.historicalDaylightRecipeID",
+            "let recipeSnapshot = settings.selectedRecipeID",
             "let seed = Int.random(in: 1...Int(Int32.max))",
             "let source = try await camera.capture(",
         ]
@@ -1073,10 +1076,6 @@ class SourceContractTests(unittest.TestCase):
         capture_tests = (HERE / "Tests/CameraPreviewCaptureTests.swift").read_text(encoding="utf-8")
         self.assertIn('recipeID: "original.tungsten_500t"', capture_tests)
         self.assertIn("source.schemaVersion, 2", capture_tests)
-        production = "\n".join(path.read_text(encoding="utf-8")
-                               for path in (HERE / "Sources").rglob("*.swift"))
-        self.assertNotIn("FilmCamera.selectedRecipe.v1", production)
-
     def test_task4_recovery_unknown_wire_and_unreadable_xctest_contract(self):
         tests = (HERE / "Tests/JobStoreTests.swift").read_text(encoding="utf-8")
         for token in [
@@ -1105,6 +1104,152 @@ class SourceContractTests(unittest.TestCase):
         store = (HERE / "Sources/Jobs/JobStore.swift").read_text(encoding="utf-8")
         self.assertNotIn("RecipeStore", store)
         self.assertNotIn("requestedRecipeID", store)
+
+
+    def test_phase4_task5_selection_persistence_single_action_and_snapshot_contract(self):
+        settings_path = HERE / "Sources/Model/CaptureSettings.swift"
+        settings = settings_path.read_text(encoding="utf-8")
+        for token in [
+            "private(set) var selectedRecipeID: String",
+            "let recipeStore: RecipeStore",
+            'private let selectionKey = "FilmCamera.selectedRecipe.v1"',
+            'private let key = "FilmCamera.captureSettings.v1"',
+            "init(defaults: UserDefaults, recipeStore: RecipeStore)",
+            "func selectRecipe(_ recipeID: String) throws",
+            "defaults.set(recipeStore.defaultRecipeID, forKey: selectionKey)",
+            "_ = try recipeStore.recipe(id: recipeID)",
+            "selectedRecipeID = recipeID",
+            "defaults.set(recipeID, forKey: selectionKey)",
+        ]:
+            self.assertIn(token, settings)
+        self.assertNotRegex(settings, r"init\(defaults: UserDefaults\)")
+
+        selection = settings[settings.index("func selectRecipe(_ recipeID: String) throws"):]
+        ordered = [
+            "_ = try recipeStore.recipe(id: recipeID)",
+            "selectedRecipeID = recipeID",
+            "defaults.set(recipeID, forKey: selectionKey)",
+        ]
+        positions = [selection.index(token) for token in ordered]
+        self.assertEqual(sorted(positions), positions)
+
+        model = (HERE / "Sources/UI/CameraViewModel.swift").read_text(encoding="utf-8")
+        self.assertIn("var recipeStore: RecipeStore { settings.recipeStore }", model)
+        select = model[model.index("func selectRecipe(_ recipeID: String)"):model.index("func start() async")]
+        self.assertEqual(select.count("try settings.selectRecipe(recipeID)"), 1)
+        self.assertEqual(select.count("previewModel?.select(recipeID)"), 1)
+        self.assertLess(select.index("try settings.selectRecipe(recipeID)"),
+                        select.index("previewModel?.select(recipeID)"))
+        self.assertIn("catch", select)
+        self.assertIn("banner = String(describing: error)", select)
+        shutter = model[model.index("func shutter(orientation:"):model.index("func background() async")]
+        snapshot_order = [
+            "let settingsSnapshot = settings.settings",
+            "let recipeSnapshot = settings.selectedRecipeID",
+            "let seed = Int.random(in: 1...Int(Int32.max))",
+            "let source = try await camera.capture(",
+        ]
+        snapshot_positions = [shutter.index(token) for token in snapshot_order]
+        self.assertEqual(sorted(snapshot_positions), snapshot_positions)
+        self.assertNotIn("await", shutter[:snapshot_positions[-1]])
+        self.assertNotIn("previewModel?.requestedRecipeID", shutter)
+
+        recipe_tests = (HERE / "Tests/RecipeAndSettingsTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testSelectedRecipeDefaultsPersistsAcrossRebuildAndRepairsInvalidSavedID",
+            "testUnknownSelectionThrowsWithoutChangingRecipeOrCaptureSettings",
+            'defaults.set("original.invalid_saved_recipe", forKey: key)',
+            'XCTAssertEqual(repaired.settings, settingsSnapshot)',
+            'XCTAssertThrowsError(try settings.selectRecipe(unknown))',
+        ]:
+            self.assertIn(token, recipe_tests)
+        model_tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "testInvalidSelectionKeepsPreviewShutterAndCaptureSettings",
+            "testEveryValidSelectionPersistsBeforeOnePreviewLoadWithoutRewritingQueuedJob",
+            "SelectionPreviewAssetPreparer", "waitForLoadCount(3)",
+            "XCTAssertEqual(coordinator.jobs.first?.source, queuedSource)",
+            'camera.capturedRecipeIDs, ["original.daylight_250d"]',
+        ]:
+            self.assertIn(token, model_tests)
+
+    def test_phase4_task5_three_native_buttons_accessibility_and_dynamic_type_contract(self):
+        screen = (HERE / "Sources/UI/CameraScreen.swift").read_text(encoding="utf-8")
+        for token in [
+            "ForEach(model.recipeStore.orderedRecipes, id: \\.id)",
+            "Button { model.selectRecipe(recipe.id) }",
+            "Text(recipe.displayName).frame(maxWidth: .infinity, minHeight: 44)",
+            ".accessibilityLabel(recipe.displayName)",
+            '.accessibilityHint("选择后，新拍摄使用\\(recipe.displayName)")',
+            ".accessibilityAddTraits(selected ? .isSelected : [])",
+            "model.settings.selectedRecipeID == recipe.id",
+            "dynamicTypeSize.isAccessibilitySize",
+            ".buttonStyle(.bordered)",
+        ]:
+            self.assertIn(token, screen)
+        self.assertNotIn("Picker(", screen)
+        self.assertIn("recipeButtons", screen)
+        self.assertIn("VStack", screen)
+        self.assertIn("HStack", screen)
+        tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+        self.assertIn('["日光 250D", "人像 400", "灯光 500T"]', tests)
+
+    def test_phase4_task5_named_preview_states_and_shared_assembly_contract(self):
+        preview = (HERE / "Sources/Preview/CameraPreviewModel.swift").read_text(encoding="utf-8")
+        for token in [
+            "recipeStore: RecipeStore? = nil",
+            "var recipeDisplayName: String { displayName(for: requestedRecipeID) }",
+            "正在准备\\(newName)",
+            "当前仍显示\\(oldName)",
+            "新拍摄使用\\(newName)",
+            "\\(newName)预览准备失败",
+            "return \"原生取景：\\(reason)\"",
+            "activeAsset?.recipeID",
+            "self.generation == expected",
+        ]:
+            self.assertIn(token, preview)
+        self.assertGreaterEqual(preview.count("当前仍显示\\(oldName)"), 2)
+        self.assertGreaterEqual(preview.count("新拍摄使用\\(newName)"), 2)
+        preview_tests = (HERE / "Tests/CameraPreviewModelTests.swift").read_text(encoding="utf-8")
+        for token in [
+            'XCTAssertTrue(model.previewMessage.contains("正在准备人像 400"))',
+            'XCTAssertTrue(model.previewMessage.contains("当前仍显示日光 250D"))',
+            'XCTAssertTrue(model.previewMessage.contains("新拍摄使用人像 400"))',
+            'XCTAssertTrue(model.previewMessage.contains("人像 400预览准备失败"))',
+            'XCTAssertTrue(model.previewMessage.contains("injected B failure"))',
+            'XCTAssertFalse(model.previewMessage.contains("当前仍显示"))',
+            "testNewestRecipeWinsWhenOlderLoadFinishesLast",
+            "testBackgroundForegroundReloadRejectsStaleGeneration",
+            "testPendingGPURejectionSurvivesInactiveActiveAndReloadRequiresNewerRealGPUCommand",
+        ]:
+            self.assertIn(token, preview_tests)
+
+        app = (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8")
+        for token in [
+            "selectedRecipeID: String? = nil",
+            "requestedRecipeID: initialRecipeID",
+            "recipeStore: resolvedStore",
+            "SettingsStore(defaults: .standard, recipeStore: recipeStore)",
+            "selectedRecipeID: settings.selectedRecipeID",
+            "previewModel.select(settings.selectedRecipeID)",
+        ]:
+            self.assertIn(token, app)
+        assembly = app[app.index("private func assembleCamera()"):]
+        startup_order = [
+            "recipeStore = try await Task.detached",
+            "settings = SettingsStore(defaults: .standard, recipeStore: recipeStore)",
+            "engine = try await Task.detached",
+            "assembleCameraPreview(",
+            "settings: settings",
+        ]
+        startup_positions = [assembly.index(token) for token in startup_order]
+        self.assertEqual(sorted(startup_positions), startup_positions)
+        self.assertNotIn("(EngineClient, RecipeStore)", assembly)
+        renderer_tests = (HERE / "Tests/MetalPreviewRendererTests.swift").read_text(encoding="utf-8")
+        self.assertIn(
+            "testAssemblyUsesPersistedSelectionAndSharedRecipeStoreOnRendererFailure",
+            renderer_tests,
+        )
 
 
 if __name__ == "__main__":

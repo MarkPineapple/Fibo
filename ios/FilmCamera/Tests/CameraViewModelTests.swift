@@ -187,6 +187,44 @@ private struct ImmediatePreviewAssetPreparer: PreviewAssetPreparing {
     }
 }
 
+private actor SelectionPreviewAssetPreparer: PreviewAssetPreparing {
+    private var requestedIDs: [String] = []
+    private var waiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    func load(recipeID: String) async throws -> PreviewAsset {
+        requestedIDs.append(recipeID)
+        let ready = waiters.filter { $0.target <= requestedIDs.count }
+        waiters.removeAll { $0.target <= requestedIDs.count }
+        for waiter in ready { waiter.continuation.resume() }
+        throw RecipeError.invalidResource("selection counting test")
+    }
+
+    func waitForLoadCount(_ target: Int) async {
+        if requestedIDs.count >= target { return }
+        await withCheckedContinuation { continuation in
+            waiters.append((target: target, continuation: continuation))
+        }
+    }
+
+    func loadCount() -> Int {
+        requestedIDs.count
+    }
+}
+
+@MainActor
+private func makeSettingsStore(
+    defaults: UserDefaults,
+    recipeStore: RecipeStore? = nil
+) throws -> SettingsStore {
+    let resolvedStore: RecipeStore
+    if let recipeStore {
+        resolvedStore = recipeStore
+    } else {
+        resolvedStore = try RecipeStore(bundle: .main)
+    }
+    return SettingsStore(defaults: defaults, recipeStore: resolvedStore)
+}
+
 @MainActor
 final class CameraViewModelTests: XCTestCase {
     func testShutterSnapshotsCurrentSettingsAndBackgroundCancels() async throws {
@@ -197,7 +235,7 @@ final class CameraViewModelTests: XCTestCase {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
         }
-        let settings = SettingsStore(defaults: defaults)
+        let settings = try makeSettingsStore(defaults: defaults)
         settings.update(exposureCompensationEV: 1.0, grainEnabled: false, halationEnabled: true)
         let camera = CameraDrivingSpy()
         let processor = ProcessingSpy(holdUntilCancel: true)
@@ -226,7 +264,7 @@ final class CameraViewModelTests: XCTestCase {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
         }
-        let settings = SettingsStore(defaults: defaults)
+        let settings = try makeSettingsStore(defaults: defaults)
         let settingsSnapshot = CaptureSettings(
             exposureCompensationEV: 0.75,
             grainEnabled: false,
@@ -290,7 +328,7 @@ final class CameraViewModelTests: XCTestCase {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
         }
-        let settings = SettingsStore(defaults: defaults)
+        let settings = try makeSettingsStore(defaults: defaults)
         let camera = CameraDrivingSpy()
         let processor = ProcessingSpy()
         let coordinator = RenderCoordinator(
@@ -360,7 +398,7 @@ final class CameraViewModelTests: XCTestCase {
         let processor = ProcessingSpy(holdUntilCancel: true)
         let coordinator = RenderCoordinator(store: store, processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
-        let model = CameraViewModel(settings: SettingsStore(defaults: defaults), camera: camera, coordinator: coordinator)
+        let model = CameraViewModel(settings: try makeSettingsStore(defaults: defaults), camera: camera, coordinator: coordinator)
 
         await model.start()
 
@@ -378,7 +416,7 @@ final class CameraViewModelTests: XCTestCase {
         let camera = CameraDrivingSpy()
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: ProcessingSpy(),
                                             memory: MemoryPolicySpy(allowed: true))
-        let model = CameraViewModel(settings: SettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
+        let model = CameraViewModel(settings: try makeSettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
                                     camera: camera, coordinator: coordinator)
         let phases = CameraPhaseController()
         let gate = AssemblyGate()
@@ -402,7 +440,7 @@ final class CameraViewModelTests: XCTestCase {
         let processor = ProcessingSpy()
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
-        let model = CameraViewModel(settings: SettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
+        let model = CameraViewModel(settings: try makeSettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
                                     camera: camera, coordinator: coordinator)
 
         let start = Task { await model.start() }
@@ -457,7 +495,7 @@ final class CameraViewModelTests: XCTestCase {
             memory: MemoryPolicySpy(allowed: true)
         )
         let model = CameraViewModel(
-            settings: SettingsStore(defaults: defaults),
+            settings: try makeSettingsStore(defaults: defaults),
             camera: camera,
             coordinator: coordinator
         )
@@ -492,7 +530,7 @@ final class CameraViewModelTests: XCTestCase {
         let processor = ProcessingSpy(holdFirstAtStage: stage)
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
-        let model = CameraViewModel(settings: SettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
+        let model = CameraViewModel(settings: try makeSettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
                                     camera: camera, coordinator: coordinator)
         await model.start()
         try await model.shutter(orientation: .portrait)
@@ -520,7 +558,7 @@ final class CameraViewModelTests: XCTestCase {
         processor.failNext(with: CaptureError.photoPermissionDenied)
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
-        let model = CameraViewModel(settings: SettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
+        let model = CameraViewModel(settings: try makeSettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
                                     camera: camera, coordinator: coordinator)
         await model.start()
         try await model.shutter(orientation: .portrait)
@@ -547,7 +585,7 @@ final class CameraViewModelTests: XCTestCase {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
         }
-        let settings = SettingsStore(defaults: defaults)
+        let settings = try makeSettingsStore(defaults: defaults)
         settings.update(exposureCompensationEV: 0.75, grainEnabled: true, halationEnabled: false)
         let camera = CameraDrivingSpy()
         let processor = ProcessingSpy()
@@ -612,8 +650,12 @@ final class CameraViewModelTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let recipeStore = try RecipeStore(bundle: .main)
+        let settings = try makeSettingsStore(defaults: defaults, recipeStore: recipeStore)
         let preview = assembleCameraPreview(
             device: device,
+            recipeStore: recipeStore,
+            selectedRecipeID: settings.selectedRecipeID,
             rendererFactory: { _, _ in throw PreviewRendererError.missingLibrary }
         )
         let camera = CameraDrivingSpy()
@@ -624,9 +666,10 @@ final class CameraViewModelTests: XCTestCase {
             memory: MemoryPolicySpy(allowed: true)
         )
         let model = CameraViewModel(
-            settings: SettingsStore(defaults: defaults),
+            settings: settings,
             camera: camera,
-            coordinator: coordinator
+            coordinator: coordinator,
+            previewModel: preview.model
         )
 
         await model.start()
@@ -648,5 +691,115 @@ final class CameraViewModelTests: XCTestCase {
         XCTAssertEqual(processor.preparedIDs, camera.capturedSourceIDs)
         XCTAssertEqual(processor.savedAssetIDs.count, 1)
         XCTAssertTrue(coordinator.jobs.isEmpty)
+    }
+
+    func testInvalidSelectionKeepsPreviewShutterAndCaptureSettings() async throws {
+        let suite = "FilmCameraTests.SelectedRecipe.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = temporaryJobRoot()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let recipeStore = try RecipeStore(bundle: .main)
+        let settings = try makeSettingsStore(defaults: defaults, recipeStore: recipeStore)
+        settings.update(exposureCompensationEV: 0.75, grainEnabled: false, halationEnabled: true)
+        let settingsSnapshot = settings.settings
+        let captureData = defaults.data(forKey: "FilmCamera.captureSettings.v1")
+        let camera = CameraDrivingSpy()
+        let processor = ProcessingSpy()
+        processor.failNext(with: CaptureError.failed("keep failed job snapshot"))
+        let coordinator = RenderCoordinator(
+            store: JobStore(root: root), processor: processor, memory: MemoryPolicySpy(allowed: true)
+        )
+        let preparer = SelectionPreviewAssetPreparer()
+        let previewModel = CameraPreviewModel(
+            requestedRecipeID: recipeStore.defaultRecipeID,
+            recipeStore: recipeStore,
+            preparer: preparer
+        )
+        let model = CameraViewModel(
+            settings: settings, camera: camera, coordinator: coordinator, previewModel: previewModel
+        )
+        await model.start()
+        XCTAssertEqual(
+            model.recipeStore.orderedRecipes.map(\.displayName),
+            ["日光 250D", "人像 400", "灯光 500T"]
+        )
+
+        model.selectRecipe("original.not_in_catalog")
+
+        XCTAssertEqual(settings.selectedRecipeID, "original.daylight_250d")
+        XCTAssertEqual(previewModel.requestedRecipeID, "original.daylight_250d")
+        XCTAssertEqual(model.banner, "未知 recipe ID：original.not_in_catalog")
+        let invalidLoadCount = await preparer.loadCount()
+        XCTAssertEqual(invalidLoadCount, 0)
+        try await model.shutter(orientation: .portrait)
+        await coordinator.drainForTesting()
+        XCTAssertEqual(camera.capturedRecipeIDs, ["original.daylight_250d"])
+        XCTAssertEqual(camera.capturedSettings, [settingsSnapshot])
+        XCTAssertEqual(settings.settings, settingsSnapshot)
+        XCTAssertEqual(defaults.data(forKey: "FilmCamera.captureSettings.v1"), captureData)
+        let job = try XCTUnwrap(coordinator.jobs.first)
+        XCTAssertEqual(job.source.recipeID, "original.daylight_250d")
+        XCTAssertEqual(job.source.settings, settingsSnapshot)
+        XCTAssertEqual(job.state, .failed)
+    }
+
+    func testEveryValidSelectionPersistsBeforeOnePreviewLoadWithoutRewritingQueuedJob() async throws {
+        let suite = "FilmCameraTests.SelectedRecipe.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = temporaryJobRoot()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let recipeStore = try RecipeStore(bundle: .main)
+        let settings = try makeSettingsStore(defaults: defaults, recipeStore: recipeStore)
+        settings.update(exposureCompensationEV: -0.75, grainEnabled: true, halationEnabled: false)
+        let settingsSnapshot = settings.settings
+        let camera = CameraDrivingSpy()
+        let processor = ProcessingSpy()
+        processor.failNext(with: CaptureError.failed("queued snapshot"))
+        let coordinator = RenderCoordinator(
+            store: JobStore(root: root), processor: processor, memory: MemoryPolicySpy(allowed: true)
+        )
+        let preparer = SelectionPreviewAssetPreparer()
+        let previewModel = CameraPreviewModel(
+            requestedRecipeID: recipeStore.defaultRecipeID,
+            recipeStore: recipeStore,
+            preparer: preparer
+        )
+        let model = CameraViewModel(
+            settings: settings, camera: camera, coordinator: coordinator, previewModel: previewModel
+        )
+        await model.start()
+        try await model.shutter(orientation: .portrait)
+        await coordinator.drainForTesting()
+        let queuedSource = try XCTUnwrap(coordinator.jobs.first?.source)
+        XCTAssertEqual(queuedSource.recipeID, "original.daylight_250d")
+
+        model.selectRecipe("original.portrait_400")
+        XCTAssertEqual(settings.selectedRecipeID, "original.portrait_400")
+        XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.portrait_400")
+        XCTAssertEqual(previewModel.requestedRecipeID, "original.portrait_400")
+        await preparer.waitForLoadCount(1)
+        XCTAssertEqual(coordinator.jobs.first?.source, queuedSource)
+        XCTAssertEqual(settings.settings, settingsSnapshot)
+
+        model.selectRecipe("original.tungsten_500t")
+        await preparer.waitForLoadCount(2)
+        model.selectRecipe("original.tungsten_500t")
+        await preparer.waitForLoadCount(3)
+
+        let finalLoadCount = await preparer.loadCount()
+        XCTAssertEqual(finalLoadCount, 3)
+        XCTAssertEqual(settings.selectedRecipeID, "original.tungsten_500t")
+        XCTAssertEqual(previewModel.requestedRecipeID, "original.tungsten_500t")
+        XCTAssertEqual(coordinator.jobs.first?.source, queuedSource)
+        XCTAssertEqual(settings.settings, settingsSnapshot)
+        let rebuilt = SettingsStore(defaults: defaults, recipeStore: recipeStore)
+        XCTAssertEqual(rebuilt.selectedRecipeID, "original.tungsten_500t")
+        XCTAssertEqual(rebuilt.settings, settingsSnapshot)
     }
 }

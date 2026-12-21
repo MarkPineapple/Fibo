@@ -61,6 +61,8 @@ struct CameraScreen: View {
 
                 ScrollView {
                     VStack(spacing: 8) {
+                        recipeSelector
+
                         HStack {
                             Text("胶片曝光")
                             Slider(value: Binding(
@@ -110,6 +112,30 @@ struct CameraScreen: View {
                 .background(.black)
                 .foregroundStyle(.white)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var recipeSelector: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(spacing: 8) { recipeButtons }
+        } else {
+            HStack(spacing: 8) { recipeButtons }
+        }
+    }
+
+    @ViewBuilder
+    private var recipeButtons: some View {
+        ForEach(model.recipeStore.orderedRecipes, id: \.id) { recipe in
+            let selected = model.settings.selectedRecipeID == recipe.id
+            Button { model.selectRecipe(recipe.id) } label: {
+                Text(recipe.displayName).frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .tint(selected ? .white : .gray)
+            .accessibilityLabel(recipe.displayName)
+            .accessibilityHint("选择后，新拍摄使用\(recipe.displayName)")
+            .accessibilityAddTraits(selected ? .isSelected : [])
         }
     }
 

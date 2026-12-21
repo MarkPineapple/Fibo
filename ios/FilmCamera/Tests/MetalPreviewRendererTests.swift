@@ -700,6 +700,36 @@ final class MetalPreviewRendererTests: XCTestCase {
         XCTAssertTrue(view.isOpaque)
     }
 
+    @MainActor
+    func testAssemblyUsesPersistedSelectionAndSharedRecipeStoreOnRendererFailure() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let suite = "FilmCameraTests.SelectedRecipe.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let recipeStore = try RecipeStore(bundle: .main)
+        let settings = SettingsStore(defaults: defaults, recipeStore: recipeStore)
+        try settings.selectRecipe("original.tungsten_500t")
+
+        let assembly = assembleCameraPreview(
+            device: device,
+            recipeStore: recipeStore,
+            selectedRecipeID: settings.selectedRecipeID,
+            rendererFactory: { _, _ in throw PreviewRendererError.missingLibrary }
+        )
+
+        XCTAssertEqual(assembly.model.requestedRecipeID, "original.tungsten_500t")
+        XCTAssertEqual(assembly.model.recipeDisplayName, "灯光 500T")
+        XCTAssertNil(assembly.renderer)
+        XCTAssertTrue(assembly.model.showsNativePreview)
+        XCTAssertFalse(assembly.model.metalRendererEnabled)
+        XCTAssertEqual(
+            assembly.model.status,
+            .nativeFallback(reason: String(describing: PreviewRendererError.missingLibrary))
+        )
+        XCTAssertTrue(assembly.model.previewMessage.contains("原生取景"))
+        XCTAssertTrue(assembly.model.previewMessage.contains(String(describing: PreviewRendererError.missingLibrary)))
+    }
+
     private func makeUniforms() -> PreviewUniforms {
         PreviewUniforms(
             exposureEV: 0,

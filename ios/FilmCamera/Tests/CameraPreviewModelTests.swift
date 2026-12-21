@@ -130,30 +130,43 @@ final class CameraPreviewModelTests: XCTestCase {
 
     func testPreparingAndFailureKeepActiveAssetWithoutNativeFallback() async throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let recipeStore = try RecipeStore(bundle: .main)
+        let oldID = "original.daylight_250d"
+        let newID = "original.portrait_400"
         let spy = PreviewAssetPreparerSpy()
-        let model = CameraPreviewModel(preparer: spy, notificationCenter: NotificationCenter())
-        let assetA = try makeAsset(device: device, recipeID: "test.A", seed: 1)
-        let initial = model.select("test.A")
-        await spy.waitForRequest("test.A")
-        await spy.finish("test.A", with: assetA)
+        let model = CameraPreviewModel(
+            requestedRecipeID: oldID,
+            recipeStore: recipeStore,
+            preparer: spy,
+            notificationCenter: NotificationCenter()
+        )
+        let assetA = try makeAsset(device: device, recipeID: oldID, seed: 1)
+        let initial = model.select(oldID)
+        await spy.waitForRequest(oldID)
+        await spy.finish(oldID, with: assetA)
         await initial.value
 
-        let preparing = model.select("test.B")
-        await spy.waitForRequest("test.B")
+        let preparing = model.select(newID)
+        await spy.waitForRequest(newID)
         XCTAssertTrue(model.activeAsset === assetA)
-        XCTAssertEqual(model.status, .preparing(recipeID: "test.B", showingRecipeID: "test.A"))
+        XCTAssertEqual(model.status, .preparing(recipeID: newID, showingRecipeID: oldID))
         XCTAssertFalse(model.showsNativePreview)
-        XCTAssertTrue(model.previewMessage.contains("正在准备新预览，当前仍显示上一配方"))
+        XCTAssertEqual(model.recipeDisplayName, "人像 400")
+        XCTAssertTrue(model.previewMessage.contains("正在准备人像 400"))
+        XCTAssertTrue(model.previewMessage.contains("当前仍显示日光 250D"))
+        XCTAssertTrue(model.previewMessage.contains("新拍摄使用人像 400"))
 
-        await spy.fail("test.B", with: PreviewModelTestError(description: "injected B failure"))
+        await spy.fail(newID, with: PreviewModelTestError(description: "injected B failure"))
         await preparing.value
         XCTAssertTrue(model.activeAsset === assetA)
         XCTAssertFalse(model.showsNativePreview)
         XCTAssertEqual(
             model.status,
-            .prepareFailed(recipeID: "test.B", showingRecipeID: "test.A", reason: "injected B failure")
+            .prepareFailed(recipeID: newID, showingRecipeID: oldID, reason: "injected B failure")
         )
-        XCTAssertTrue(model.previewMessage.contains("新预览准备失败，当前仍显示上一配方"))
+        XCTAssertTrue(model.previewMessage.contains("人像 400预览准备失败"))
+        XCTAssertTrue(model.previewMessage.contains("当前仍显示日光 250D"))
+        XCTAssertTrue(model.previewMessage.contains("新拍摄使用人像 400"))
         XCTAssertTrue(model.previewMessage.contains("injected B failure"))
         XCTAssertFalse(model.previewMessage.contains("原生取景"))
     }
@@ -171,6 +184,8 @@ final class CameraPreviewModelTests: XCTestCase {
         XCTAssertEqual(model.status, .nativeFallback(reason: "formal LUT missing"))
         XCTAssertTrue(model.previewMessage.contains("原生取景"))
         XCTAssertTrue(model.previewMessage.contains("formal LUT missing"))
+        XCTAssertFalse(model.previewMessage.contains("上一配方"))
+        XCTAssertFalse(model.previewMessage.contains("当前仍显示"))
     }
 
     func testInvalidInputUsesNativeUntilValidFrameArrives() async throws {

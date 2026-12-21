@@ -45,7 +45,7 @@ enum CameraPreviewStatus: Equatable {
 final class CameraPreviewModel {
     private(set) var activeAsset: PreviewAsset?
     private(set) var requestedRecipeID: String
-    let recipeDisplayName: String
+    var recipeDisplayName: String { displayName(for: requestedRecipeID) }
     private(set) var quality: PreviewQuality
     private(set) var isForeground = true
 
@@ -70,14 +70,18 @@ final class CameraPreviewModel {
         case .idle:
             return "原生取景：尚未准备预览资源"
         case .preparing(let recipeID, let showingRecipeID):
-            if showingRecipeID != nil {
-                return "正在准备新预览，当前仍显示上一配方；胶片近似预览，成片以完整精算为准"
+            let newName = displayName(for: recipeID)
+            if let showingRecipeID {
+                let oldName = displayName(for: showingRecipeID)
+                return "正在准备\(newName)，当前仍显示\(oldName)；新拍摄使用\(newName)；胶片近似预览，成片以完整精算为准"
             }
-            return "原生取景：正在准备预览资源 \(recipeID)"
+            return "原生取景：正在准备\(newName)；新拍摄使用\(newName)"
         case .ready:
             return "胶片近似预览，成片以完整精算为准"
-        case .prepareFailed(_, _, let reason):
-            return "新预览准备失败，当前仍显示上一配方：\(reason)；胶片近似预览，成片以完整精算为准"
+        case .prepareFailed(let recipeID, let showingRecipeID, let reason):
+            let newName = displayName(for: recipeID)
+            let oldName = displayName(for: showingRecipeID)
+            return "\(newName)预览准备失败，当前仍显示\(oldName)；新拍摄使用\(newName)：\(reason)；胶片近似预览，成片以完整精算为准"
         case .nativeFallback(let reason):
             return "原生取景：\(reason)"
         }
@@ -99,6 +103,9 @@ final class CameraPreviewModel {
     private var memoryWarning = false
 
     @ObservationIgnored private let preparer: any PreviewAssetPreparing
+    @ObservationIgnored private let recipeStore: RecipeStore?
+    @ObservationIgnored private let initialRecipeID: String
+    @ObservationIgnored private let initialRecipeDisplayName: String
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let thermalState: @Sendable () -> ProcessInfo.ThermalState
     @ObservationIgnored private let qualityHandler: (@Sendable (PreviewQuality) -> Void)?
@@ -109,6 +116,7 @@ final class CameraPreviewModel {
     init(
         requestedRecipeID: String = RecipeStore.historicalDaylightRecipeID,
         recipeDisplayName: String = "日光 250D",
+        recipeStore: RecipeStore? = nil,
         preparer: any PreviewAssetPreparing,
         notificationCenter: NotificationCenter = .default,
         thermalState: @escaping @Sendable () -> ProcessInfo.ThermalState = {
@@ -120,7 +128,9 @@ final class CameraPreviewModel {
         reloadHandler: (@Sendable () -> Void)? = nil
     ) {
         self.requestedRecipeID = requestedRecipeID
-        self.recipeDisplayName = recipeDisplayName
+        self.initialRecipeID = requestedRecipeID
+        self.initialRecipeDisplayName = recipeDisplayName
+        self.recipeStore = recipeStore
         self.preparer = preparer
         self.notificationCenter = notificationCenter
         self.thermalState = thermalState
@@ -241,6 +251,14 @@ final class CameraPreviewModel {
         activeAsset = nil
         inputRejection = nil
         return select(recipeID)
+    }
+
+    private func displayName(for recipeID: String) -> String {
+        if let recipeStore, let recipe = try? recipeStore.recipe(id: recipeID) {
+            return recipe.displayName
+        }
+        if recipeID == initialRecipeID { return initialRecipeDisplayName }
+        return recipeID
     }
 
     private func applyThermalState() {

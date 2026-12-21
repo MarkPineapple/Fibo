@@ -151,6 +151,7 @@ func assembleCameraPreview(
     device: MTLDevice,
     bundle: Bundle = .main,
     recipeStore: RecipeStore? = nil,
+    selectedRecipeID: String? = nil,
     rendererFactory: (MTLDevice, Bundle) throws -> MetalPreviewRenderer = { device, bundle in
         try MetalPreviewRenderer(device: device, bundle: bundle)
     }
@@ -180,11 +181,15 @@ func assembleCameraPreview(
         rendererFailureReason = String(describing: error)
     }
     let unavailableReason = rendererFailureReason ?? storeFailureReason
-    let defaultRecipe = resolvedStore?.orderedRecipes.first
+    let initialRecipeID = selectedRecipeID ?? resolvedStore?.defaultRecipeID ?? RecipeStore.historicalDaylightRecipeID
+    let initialRecipe = resolvedStore.flatMap { try? $0.recipe(id: initialRecipeID) }
+    let initialDisplayName = initialRecipe?.displayName ??
+        (initialRecipeID == RecipeStore.historicalDaylightRecipeID ? "日光 250D" : initialRecipeID)
 
     let model = CameraPreviewModel(
-        requestedRecipeID: resolvedStore?.defaultRecipeID ?? RecipeStore.historicalDaylightRecipeID,
-        recipeDisplayName: defaultRecipe?.displayName ?? "日光 250D",
+        requestedRecipeID: initialRecipeID,
+        recipeDisplayName: initialDisplayName,
+        recipeStore: resolvedStore,
         preparer: preparer,
         qualityHandler: { [weak renderer] quality in
             renderer?.update(quality: quality)
@@ -264,32 +269,37 @@ private struct CameraRootView: View {
         guard model == nil, startupError == nil else { return }
         let engine: EngineClient
         let recipeStore: RecipeStore
+        let settings: SettingsStore
         do {
-            let assembled = try await Task.detached { () throws -> (EngineClient, RecipeStore) in
-                let recipeStore = try RecipeStore(bundle: .main)
-                let engine = try EngineClient(bundle: .main, recipeStore: recipeStore)
-                return (engine, recipeStore)
+            recipeStore = try await Task.detached {
+                try RecipeStore(bundle: .main)
             }.value
-            engine = assembled.0
-            recipeStore = assembled.1
+            settings = SettingsStore(defaults: .standard, recipeStore: recipeStore)
+            engine = try await Task.detached {
+                try EngineClient(bundle: .main, recipeStore: recipeStore)
+            }.value
         } catch {
             startupError = "胶片引擎启动失败，无法拍摄：\(error)"
             return
         }
 
         let camera = CameraController()
-        let preview = assembleCameraPreview(device: engine.metalDevice, recipeStore: recipeStore)
+        let preview = assembleCameraPreview(
+            device: engine.metalDevice,
+            recipeStore: recipeStore,
+            selectedRecipeID: settings.selectedRecipeID
+        )
         let previewModel = preview.model
         if let renderer = preview.renderer {
             camera.previewSink = renderer
-            previewModel.select(recipeStore.defaultRecipeID)
+            previewModel.select(settings.selectedRecipeID)
         }
 
         let photos = SystemPhotoLibrary()
         let processor = CaptureProcessor(renderer: engine, photos: photos)
         let coordinator = RenderCoordinator(store: JobStore(), processor: processor, memory: CaptureMemoryPolicy())
         let model = CameraViewModel(
-            settings: SettingsStore(defaults: .standard),
+            settings: settings,
             camera: camera,
             coordinator: coordinator, previewModel: previewModel
         )

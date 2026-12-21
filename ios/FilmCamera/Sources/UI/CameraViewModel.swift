@@ -7,6 +7,7 @@ import UIKit
 @MainActor
 final class CameraViewModel {
     let settings: SettingsStore
+    var recipeStore: RecipeStore { settings.recipeStore }
     let coordinator: RenderCoordinator
     private let camera: CameraDriving
     private let previewModel: CameraPreviewModel?
@@ -32,7 +33,12 @@ final class CameraViewModel {
     }
 
     func selectRecipe(_ recipeID: String) {
-        previewModel?.select(recipeID)
+        do {
+            try settings.selectRecipe(recipeID)
+            previewModel?.select(recipeID)
+        } catch {
+            banner = String(describing: error)
+        }
     }
 
     func start() async {
@@ -112,7 +118,7 @@ final class CameraViewModel {
         capturing = true
         defer { capturing = false }
         let settingsSnapshot = settings.settings
-        let recipeSnapshot = previewModel?.requestedRecipeID ?? RecipeStore.historicalDaylightRecipeID
+        let recipeSnapshot = settings.selectedRecipeID
         let seed = Int.random(in: 1...Int(Int32.max))
         do {
             let source = try await camera.capture(settings: settingsSnapshot, recipeID: recipeSnapshot, grainSeed: seed,
