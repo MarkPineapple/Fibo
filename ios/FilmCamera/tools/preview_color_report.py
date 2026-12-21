@@ -9,10 +9,12 @@ The fixed median <= 2.0 and P95 <= 5.0 budget applies independently to the
 LUT-only ColorChecker and neutral-gray groups; the dense grid is summarized
 separately. Raw product-full ProPhoto capture is explicitly partial: the CLI
 returns nonzero until the real OutputTransformer and final P3 comparison exist.
+The synthetic scene bands are numeric diagnostics, not aesthetic sample evidence.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -82,7 +84,8 @@ COLORCHECKER_NAMES = [
 
 FIXTURE_BANDS = [
     "neutral_grayscale", "colorchecker", "skin", "sky", "foliage",
-    "highlight_edge", "grain_halation_100pct",
+    "highlight_edge", "red_clothing", "mixed_illuminants",
+    "point_lights_night", "grain_halation_100pct",
 ]
 FIXTURE_BAND_HEIGHT = 16
 FIXTURE_WIDTH = 64
@@ -479,6 +482,24 @@ def make_end_to_end_fixture() -> np.ndarray:
             target[:] = 0.02
             target[:, FIXTURE_WIDTH // 2:] = 1.0
             target[:, FIXTURE_WIDTH // 2 - 1:FIXTURE_WIDTH // 2 + 1] = [1.0, 0.55, 0.1]
+        elif name == "red_clothing":
+            target[:] = [0.62, 0.075, 0.055]
+            folds = 0.82 + 0.18 * np.sin(np.linspace(0.0, 4.0 * np.pi, FIXTURE_WIDTH))
+            target *= folds[None, :, None]
+        elif name == "mixed_illuminants":
+            warm = np.array([0.72, 0.48, 0.28])
+            cool = np.array([0.26, 0.42, 0.72])
+            mix = np.clip((x - 24.0) / 16.0, 0.0, 1.0)
+            target[:] = warm * (1.0 - mix[None, :, None]) + cool * mix[None, :, None]
+        elif name == "point_lights_night":
+            target[:] = [0.004, 0.006, 0.012]
+            xx, yy = np.meshgrid(np.arange(FIXTURE_WIDTH), np.arange(FIXTURE_BAND_HEIGHT))
+            for cx, cy, rgb in (
+                (10, 5, [1.0, 0.82, 0.48]),
+                (31, 10, [0.52, 0.72, 1.0]),
+                (52, 4, [1.0, 1.0, 1.0]),
+            ):
+                target[(xx - cx) ** 2 + (yy - cy) ** 2 <= 4] = rgb
         elif name == "grain_halation_100pct":
             xx, yy = np.meshgrid(np.arange(FIXTURE_WIDTH), np.arange(FIXTURE_BAND_HEIGHT))
             texture = 0.5 + 0.22 * np.sin(xx * 1.7 + yy * 2.3) + 0.12 * np.cos(xx * 0.31 - yy)
@@ -576,6 +597,8 @@ def generate_report(library, resources, recipe_path, preview_dir, output_dir, mo
     if mode not in {"both", "lut-only", "end-to-end"}:
         raise ValueError(f"unknown report mode: {mode}")
     recipe = bake.load_recipe(recipe_path)
+    material_lock_path = Path(recipe_path).parent / "materials.lock.json"
+    material_lock_sha256 = hashlib.sha256(material_lock_path.read_bytes()).hexdigest()
     manifest, table = load_validated_lut(recipe_path, preview_dir)
     if table.shape != (33, 33, 33, 3):
         raise ValueError(f"formal preview LUT must be 33 cubed, got {table.shape}")
@@ -585,7 +608,10 @@ def generate_report(library, resources, recipe_path, preview_dir, output_dir, mo
 
     report = {
         "schema_version": 1,
+        "recipe_id": recipe["id"],
+        "recipe_revision": recipe["revision"],
         "recipe_sha256": manifest["recipe_sha256"],
+        "material_lock_sha256": material_lock_sha256,
         "lut_sha256": manifest["lut_sha256"],
         "asset_engine_build_info": manifest["engine_build_info"],
         "p95_definition": P95_DEFINITION,

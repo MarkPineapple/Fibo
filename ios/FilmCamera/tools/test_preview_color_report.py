@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import sys
@@ -100,6 +101,12 @@ class FakeEngine:
     def __init__(self):
         self.opened = []
         self.tiers = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
 
     def open(self, frame, delta):
         self.opened.append((frame.copy(), copy.deepcopy(delta)))
@@ -286,6 +293,24 @@ class PreviewColourTests(unittest.TestCase):
         self.assertIn("worst_sample", groups["colorchecker"])
         self.assertNotIn("median_limit", groups["dense_grid"])
 
+    def test_fixture_has_all_ten_numeric_diagnostic_bands(self):
+        expected = [
+            "neutral_grayscale", "colorchecker", "skin", "sky", "foliage",
+            "highlight_edge", "red_clothing", "mixed_illuminants",
+            "point_lights_night", "grain_halation_100pct",
+        ]
+        self.assertEqual(expected, colour.FIXTURE_BANDS)
+        fixture = colour.make_end_to_end_fixture()
+        self.assertEqual((colour.FIXTURE_BAND_HEIGHT * 10, colour.FIXTURE_WIDTH, 3), fixture.shape)
+        self.assertTrue(np.isfinite(fixture).all())
+        self.assertTrue(np.all((fixture >= 0.0) & (fixture <= 1.0)))
+        categories = colour._fixture_categories()
+        for band, name in enumerate(expected):
+            rows = categories[
+                band * colour.FIXTURE_BAND_HEIGHT:(band + 1) * colour.FIXTURE_BAND_HEIGHT
+            ]
+            self.assertTrue(np.all(rows == name), name)
+
     def test_product_fixture_is_linear_prophoto_not_encoded_p3(self):
         fixture = colour.make_end_to_end_fixture()
         converted = colour.p3_encoded_to_prophoto_linear(fixture)
@@ -329,7 +354,11 @@ class PreviewColourTests(unittest.TestCase):
         reasons = " ".join(result.get("incomplete_reasons", []))
         self.assertIn("OutputTransformer", reasons)
         self.assertIn("Display P3", reasons)
-        self.assertEqual(7, len(result["crop_files"]))
+        self.assertEqual(10, len(result["crop_files"]))
+        self.assertEqual(
+            [f"{name}_direct_lut_and_raw_product.npz" for name in colour.FIXTURE_BANDS],
+            [Path(path).name for path in result["crop_files"]],
+        )
         crop_path = Path(result["crop_files"][0])
         self.assertEqual("neutral_grayscale_direct_lut_and_raw_product.npz", crop_path.name)
         with np.load(output / crop_path) as crop:
@@ -337,6 +366,32 @@ class PreviewColourTests(unittest.TestCase):
                 "input_display_p3_encoded", "direct_display_p3_encoded",
                 "lut_display_p3_encoded", "product_prophoto_encoded_pre_output_transform",
             }, set(crop.files))
+
+    def test_generate_report_binds_each_recipe_revision_and_material_lock(self):
+        recipe_ids = [
+            "original.daylight_250d", "original.portrait_400", "original.tungsten_500t",
+        ]
+        lock_path = RECIPE.parent / "materials.lock.json"
+        expected_lock_sha = hashlib.sha256(lock_path.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preview = root / "synthetic-preview-test-only"
+            for recipe_id in recipe_ids:
+                recipe_path = RECIPE.parent / f"{recipe_id}.json"
+                recipe = bake.load_recipe(recipe_path)
+                bake.write_assets(
+                    preview, recipe_path, identity_lut(33).tobytes(), "unit-test-only-not-a-report",
+                )
+                fake_module = SimpleNamespace(Engine=lambda **kwargs: FakeEngine())
+                with mock.patch.dict(sys.modules, {"spk_ctypes": fake_module}), \
+                        mock.patch.object(colour, "run_lut_only", return_value={"status": "complete"}):
+                    report = colour.generate_report(
+                        "unit-test", "unit-test", recipe_path, preview, root / "output", "lut-only",
+                    )
+                with self.subTest(recipe_id=recipe_id):
+                    self.assertEqual(recipe_id, report.get("recipe_id"))
+                    self.assertEqual(recipe["revision"], report.get("recipe_revision"))
+                    self.assertEqual(expected_lock_sha, report.get("material_lock_sha256"))
 
     def test_loader_reuses_baker_asset_validation(self):
         with tempfile.TemporaryDirectory() as temporary:

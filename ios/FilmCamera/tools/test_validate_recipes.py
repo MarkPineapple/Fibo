@@ -63,6 +63,8 @@ class FakeSession:
         self.reply = {"params": copy.deepcopy(delta)}
         if engine.bad_params == label:
             self.reply["params"]["output_color_space"] = "wrong-space"
+        elif isinstance(engine.bad_params, tuple) and engine.bad_params[0] == label:
+            self.reply["params"][engine.bad_params[1]] = "resolved-mismatch"
 
     def __enter__(self):
         return self
@@ -262,6 +264,16 @@ class RecipeValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "finite"):
             validator.validate_profile_data(portra, "kodak_portra_400")
 
+    def test_vision3_and_2383_reject_additional_null_in_non_whitelisted_field(self):
+        for stock in ("kodak_vision3_250d", "kodak_vision3_500t", "kodak_2383"):
+            with self.subTest(stock=stock):
+                self.assertNotIn("log_sensitivity", validator.PROFILE_NULL_WHITELIST[stock])
+                profile = json.loads((self.resources / f"profiles/{stock}.json").read_text(
+                    encoding="utf-8"))
+                profile["data"]["log_sensitivity"][0][0] = None
+                with self.assertRaisesRegex(ValueError, f"{stock}.*null"):
+                    validator.validate_profile_data(profile, stock)
+
     def test_all_five_real_profiles_validate_without_changing_sha(self):
         for stock in STOCKS:
             with self.subTest(stock=stock):
@@ -315,10 +327,16 @@ class RecipeValidationTests(unittest.TestCase):
             index_path.write_text(json.dumps(index), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "side"):
                 validator.validate_minilab(resources)
-            entry["side"] = 65
+            index = json.loads(original_index)
+            entry = index["pairs"]["kodak_portra_400|kodak_portra_endura"]["sRGB"]
             entry["film_hash"] = "0" * 16
+            table_path.write_bytes(original_table)
             index_path.write_text(json.dumps(index), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "identity|film_hash"):
+            saved_entry = json.loads(index_path.read_text(encoding="utf-8"))[
+                "pairs"]["kodak_portra_400|kodak_portra_endura"]["sRGB"]
+            self.assertEqual(65, saved_entry["side"])
+            self.assertEqual("0" * 16, saved_entry["film_hash"])
+            with self.assertRaisesRegex(ValueError, "film_hash Profile identity mismatch"):
                 validator.validate_minilab(resources)
 
             index = json.loads(original_index)
@@ -397,12 +415,18 @@ class RecipeValidationTests(unittest.TestCase):
                 self.assertNotIn(("atlas", "live"), engine.tiers)
                 self.assertNotIn(("product", "live"), engine.tiers)
 
-    def test_benchmark_rejects_unresolved_stock_colour_cctf_or_seed(self):
-        engine = FakeEngine(bad_params="product")
-        with tempfile.TemporaryDirectory() as temporary:
-            with self.assertRaisesRegex(ValueError, "params|output_color_space"):
-                validator.benchmark_recipe(
-                    engine, RECIPE_DIR / "original.daylight_250d.json", Path(temporary))
+    def test_benchmark_rejects_each_unresolved_stock_colour_cctf_and_seed(self):
+        parameters = (
+            "film_stock", "print_stock", "input_color_space", "output_color_space",
+            "input_cctf_decoding", "output_cctf_encoding", "grain_seed",
+        )
+        for parameter in parameters:
+            with self.subTest(parameter=parameter), tempfile.TemporaryDirectory() as temporary:
+                engine = FakeEngine(bad_params=("product", parameter))
+                with self.assertRaisesRegex(
+                        ValueError, f"resolved params mismatch for {parameter}"):
+                    validator.benchmark_recipe(
+                        engine, RECIPE_DIR / "original.daylight_250d.json", Path(temporary))
 
     def test_benchmark_command_loads_library_and_writes_three_reports(self):
         with tempfile.TemporaryDirectory() as temporary:
