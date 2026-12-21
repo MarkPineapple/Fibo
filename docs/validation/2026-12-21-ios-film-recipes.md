@@ -120,3 +120,26 @@ python -m unittest -v source_contract.py test_bake_preview_lut.py test_preview_c
 4. 在 Apple 环境运行真实 full-render benchmark，记录 product-full 的 finite、opaque、resolved metadata 和实测耗时；本轮没有 benchmark 数字。
 5. 运行 engine all、`gpu_smoke`、math guard、minilab checks；真实 parity 只有提供并实际使用 REF 才能记为已执行。
 6. 运行 XCTest 和真实设备样片拍摄；完成首轮配方的目视评审前，CHANGELOG 继续保持“首轮配方／待真实样片目视评审”。
+
+## 8. 阶段 4 最终本机复验与源码审查
+
+最终复验 HEAD：`832c34e9afced81fc8cdfaff2597e23189e1cff3`。以下命令均在 Windows 工作区重新执行并观察退出码 0：
+
+| 检查 | 最终结果 |
+| --- | --- |
+| `python -m unittest discover -s ios/FilmCamera/tools -p "test_*.py"` | 90 项，OK |
+| `python ios/FilmCamera/tools/source_contract.py` | 36 项，OK；与上一行合计 126 项现行 FilmCamera 本机检查 |
+| `python -m unittest discover -s engine/tests -p "ios*_contract.py"` | 10 项，OK |
+| `cd engine/tests && python -m unittest test_spk_test_paths.py -v` | 9 项，OK |
+| `python .superpowers/sdd/phase2-whole-review-contract.py` | 14 项，OK |
+| 四个 iOS／CI shell 的 `bash -n` | 全部退出码 0；不是 macOS Bash 3.2 实机验证 |
+| PyYAML BaseLoader 解析 `.github/workflows/*.yml` 与 `ios/FilmCamera/project.yml` | 5 个文件可解析；不等于 GitHub Actions 已调度 |
+| `recipe_materials.py check-lock` | 12 个锁定文件，OK |
+| `minilab_catalog_check.py ios/build/recipe-EngineResources` | 2 entries、2 tables、6591056 bytes payload，OK |
+| `git diff --check`、`git status --short --branch` | 无格式错误；工作树干净，仅显示 `feature/ios-film-camera` |
+
+最终独立全分支源码复审结论为“源码可交付性 Approved”，Critical／Important／Minor 均为零。异步测试的 deadline、预取消清理、非默认配方负例及 preview load 入口的持久化顺序断言均已补齐；这些仍不是 XCTest 执行结果。
+
+两份 `.superpowers/sdd` 下被忽略的 Phase 2 focused 历史快照包含旧 API／文案断言，不属于现行门禁；本记录不以它们冒充当前回归，也不为迎合快照回退生产接口。
+
+截至该 HEAD，仍未 push、未触发 Actions、未生成正式 Preview LUT／metallib、未进行 Apple 编译或 XCTest。云端、真机、最终 P3 与审美验收继续保留下述状态：**未执行／Pending**。
