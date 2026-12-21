@@ -1,3 +1,4 @@
+import CoreVideo
 import Metal
 import UIKit
 import XCTest
@@ -350,7 +351,7 @@ final class CameraPreviewModelTests: XCTestCase {
         XCTAssertEqual(model.previewMessage, "原生取景：\(reason)")
     }
 
-    func testReloadPreviewUsesNativePreparingAndActivatesNewAssetAfterGPURejection() async throws {
+    func testPendingGPURejectionSurvivesInactiveActiveAndReloadRequiresNewerRealGPUCommand() async throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let spy = PreviewAssetPreparerSpy()
         let renderer = try MetalPreviewRenderer(device: device)
@@ -365,16 +366,29 @@ final class CameraPreviewModelTests: XCTestCase {
         await spy.finish("test.A", with: oldAsset)
         await initial.value
         let newAsset = try makeAsset(device: device, recipeID: "test.A", seed: 2)
+        let view = MetalCameraPreviewView(frame: CGRect(x: 0, y: 0, width: 2, height: 2), device: nil)
         connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
-        renderer.activate(oldAsset)
+        synchronizePreview(renderer: renderer, view: view, asset: oldAsset, model: model)
         let failedCommandID = renderer.makeCommandIDForTesting()
         renderer.simulateCommandFailureForTesting(
             reason: "reload required", asset: oldAsset, commandID: failedCommandID
         )
-        let rejectionToken = renderer.currentRejectionTokenForTesting()
-        renderer.rejectionHandler?(rejectionToken, "reload required")
+
+        // Do not commit the pending failure. Both lifecycle changes must supersede that
+        // delivery and re-deliver the still-current rejection without any new GPU success.
+        model.inactive()
+        renderer.setRenderingEnabled(false)
+        XCTAssertNil(model.foreground())
+        renderer.setRenderingEnabled(true)
+        await drainMainQueue()
+
+        XCTAssertTrue(model.activeAsset === oldAsset)
+        XCTAssertEqual(model.status, .nativeFallback(reason: "reload required"))
         XCTAssertTrue(model.showsNativePreview)
         XCTAssertTrue(model.canReloadPreview)
+        XCTAssertFalse(renderer.isRenderingEnabledForTesting)
+        XCTAssertEqual(renderer.currentGPURejectionForTesting()?.commandID, failedCommandID)
+        XCTAssertEqual(renderer.currentGPURejectionForTesting()?.reason, "reload required")
 
         let reload = model.reloadPreview()
         XCTAssertNil(model.activeAsset)
@@ -391,13 +405,98 @@ final class CameraPreviewModelTests: XCTestCase {
         await spy.waitForRequest("test.A", index: 1)
         await spy.finish("test.A", requestIndex: 1, with: newAsset)
         await reload.value
-        renderer.activate(newAsset)
-
         XCTAssertTrue(model.activeAsset === newAsset)
+
+        // Activation alone is not recovery. Drive the real SwiftUI synchronization path,
+        // then require a strictly newer, completed Metal command before asserting recovery.
+        synchronizePreview(renderer: renderer, view: view, asset: newAsset, model: model)
+        let success = try renderer.renderOffscreenForTesting(
+            frame: try makeFrame(),
+            asset: newAsset,
+            uniforms: PreviewUniforms.make(
+                settings: CaptureSettings(), quality: model.quality, seed: newAsset.previewSeed
+            ),
+            orientation: .landscapeRight,
+            outputSize: CGSize(width: 2, height: 2)
+        )
+        XCTAssertGreaterThan(success.commandID, failedCommandID)
+        success.commandBuffer.waitUntilCompleted()
+        XCTAssertEqual(success.commandBuffer.status, .completed)
+        XCTAssertNil(success.commandBuffer.error)
+        await drainMainQueue()
+
         XCTAssertEqual(model.status, .ready(recipeID: "test.A"))
+        XCTAssertFalse(model.showsNativePreview)
+        XCTAssertFalse(model.canReloadPreview)
+        XCTAssertTrue(renderer.isRenderingEnabledForTesting)
         XCTAssertNil(renderer.currentGPURejectionForTesting())
         let count = await spy.loadCount("test.A")
         XCTAssertEqual(count, 2)
+
+        let nextFailure = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandFailureForTesting(
+            reason: "failure after real recovery", asset: newAsset, commandID: nextFailure
+        )
+        await drainMainQueue()
+        XCTAssertEqual(model.status, .nativeFallback(reason: "failure after real recovery"))
+        XCTAssertTrue(model.showsNativePreview)
+        XCTAssertTrue(model.canReloadPreview)
+        XCTAssertFalse(renderer.isRenderingEnabledForTesting)
+        XCTAssertEqual(renderer.currentGPURejectionForTesting()?.commandID, nextFailure)
+    }
+
+    private func synchronizePreview(
+        renderer: MetalPreviewRenderer,
+        view: MetalCameraPreviewView,
+        asset: PreviewAsset,
+        model: CameraPreviewModel
+    ) {
+        MetalCameraPreview(
+            renderer: renderer,
+            asset: asset,
+            uniforms: PreviewUniforms.make(
+                settings: CaptureSettings(), quality: model.quality, seed: asset.previewSeed
+            ),
+            quality: model.quality,
+            renderingEnabled: model.metalRendererEnabled,
+            orientationSource: CameraPreviewOrientationSource()
+        ).synchronize(view)
+    }
+
+    private func drainMainQueue() async {
+        let drained = expectation(description: "preview main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        await fulfillment(of: [drained], timeout: 1)
+    }
+
+    private func makeFrame() throws -> PreviewFrame {
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            2,
+            2,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            [kCVPixelBufferMetalCompatibilityKey as String: true] as CFDictionary,
+            &pixelBuffer
+        )
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let pixelBuffer = try XCTUnwrap(pixelBuffer)
+        CVBufferSetAttachment(
+            pixelBuffer, kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate
+        )
+        CVBufferSetAttachment(
+            pixelBuffer, kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate
+        )
+        CVBufferSetAttachment(
+            pixelBuffer, kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_sRGB, .shouldPropagate
+        )
+        return PreviewFrame(
+            pixelBuffer: pixelBuffer,
+            format: try PreviewInputFormat.inspect(pixelBuffer)
+        )
     }
 
     func testStaleRejectionDeliveryAfterActivateDoesNotChangeModel() async throws {

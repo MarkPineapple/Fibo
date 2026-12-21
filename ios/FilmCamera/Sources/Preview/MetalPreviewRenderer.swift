@@ -81,6 +81,22 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         let handler: @Sendable (UInt64, String) -> Void
     }
 
+    private struct RenderingUpdate {
+        let shouldDraw: Bool
+        let rejection: RejectionDelivery?
+        let shouldNotifyRecovery: Bool
+
+        init(
+            shouldDraw: Bool,
+            rejection: RejectionDelivery? = nil,
+            shouldNotifyRecovery: Bool = false
+        ) {
+            self.shouldDraw = shouldDraw
+            self.rejection = rejection
+            self.shouldNotifyRecovery = shouldNotifyRecovery
+        }
+    }
+
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
@@ -161,9 +177,9 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         pauseDeliveryCommitForTesting()
 #endif
         model.rejectInput(reason: reason)
-        let shouldDraw = applyRenderingEnabledLocked(model.metalRendererEnabled)
+        let update = applyRenderingEnabledLocked(model.metalRendererEnabled)
         lock.unlock()
-        if shouldDraw { requestDraw() }
+        notifyRenderingUpdate(update)
         return true
     }
 
@@ -182,26 +198,43 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         pauseDeliveryCommitForTesting()
 #endif
         model.recoverInput()
-        let shouldDraw = applyRenderingEnabledLocked(model.metalRendererEnabled)
+        let update = applyRenderingEnabledLocked(model.metalRendererEnabled)
         lock.unlock()
-        if shouldDraw { requestDraw() }
+        notifyRenderingUpdate(update)
         return true
     }
 
     func setRenderingEnabled(_ enabled: Bool) {
         lock.lock()
-        let shouldDraw = applyRenderingEnabledLocked(enabled)
+        let update = applyRenderingEnabledLocked(enabled)
         lock.unlock()
-        if shouldDraw { requestDraw() }
+        notifyRenderingUpdate(update)
     }
 
-    private func applyRenderingEnabledLocked(_ enabled: Bool) -> Bool {
-        guard renderingEnabled != enabled else { return false }
+    private func applyRenderingEnabledLocked(_ enabled: Bool) -> RenderingUpdate {
+        guard renderingEnabled != enabled else { return RenderingUpdate(shouldDraw: false) }
         renderingEnabled = enabled
         latest = nil
         generation += 1
         rejectionToken += 1
-        return enabled
+        // A lifecycle transition invalidates older deliveries, not the underlying state.
+        // Re-offer that state with the new token so a pending callback cannot strand the model.
+        if let currentRejection = lastRejection {
+            return RenderingUpdate(
+                shouldDraw: enabled,
+                rejection: makeRejectionDeliveryLocked(reason: currentRejection)
+            )
+        }
+        return RenderingUpdate(shouldDraw: enabled, shouldNotifyRecovery: true)
+    }
+
+    private func notifyRenderingUpdate(_ update: RenderingUpdate) {
+        if let rejection = update.rejection {
+            notifyRejection(rejection)
+        } else if update.shouldNotifyRecovery {
+            notifyValidFrame()
+        }
+        if update.shouldDraw { requestDraw() }
     }
 
     // Explicit housekeeping only; no per-frame async closure or frame-state reset.
@@ -688,6 +721,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
 #if DEBUG
 final class PreviewOffscreenRender {
     let commandBuffer: MTLCommandBuffer
+    let commandID: UInt64
     let texture: MTLTexture
     let width: Int
     let height: Int
@@ -695,11 +729,13 @@ final class PreviewOffscreenRender {
 
     init(
         commandBuffer: MTLCommandBuffer,
+        commandID: UInt64,
         texture: MTLTexture,
         width: Int,
         height: Int
     ) {
         self.commandBuffer = commandBuffer
+        self.commandID = commandID
         self.texture = texture
         self.width = width
         self.height = height
@@ -755,6 +791,7 @@ extension MetalPreviewRenderer {
         )
         return PreviewOffscreenRender(
             commandBuffer: commands,
+            commandID: state.commandID,
             texture: texture,
             width: width,
             height: height

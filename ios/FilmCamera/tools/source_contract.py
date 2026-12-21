@@ -658,11 +658,32 @@ class SourceContractTests(unittest.TestCase):
             "testSettingsAndQualityNotificationsDoNotReloadOrChangeCaptureWire",
             "testModelDeinitStopsNotificationCallbacks",
             "testRendererInitializationFailureUsesActualReasonAndNativePreview",
-            "testReloadPreviewUsesNativePreparingAndActivatesNewAssetAfterGPURejection",
-            "renderer?.prepareForReload()", "late old-asset failure",
+            "testPendingGPURejectionSurvivesInactiveActiveAndReloadRequiresNewerRealGPUCommand",
+            "renderer?.prepareForReload()", "late old-asset failure", ".synchronize(view)",
         ]:
             self.assertIn(token, tests)
         self.assertNotIn("Task.sleep", tests)
+        lifecycle = tests.index(
+            "func testPendingGPURejectionSurvivesInactiveActiveAndReloadRequiresNewerRealGPUCommand()")
+        lifecycle_body = tests[lifecycle:tests.index("\n    private func synchronizePreview", lifecycle)]
+        for token in [
+            "model.inactive()", "renderer.setRenderingEnabled(false)",
+            "XCTAssertNil(model.foreground())", "renderer.setRenderingEnabled(true)",
+            "XCTAssertTrue(model.showsNativePreview)", "XCTAssertTrue(model.canReloadPreview)",
+            "XCTAssertEqual(renderer.currentGPURejectionForTesting()?.commandID, failedCommandID)",
+            "let success = try renderer.renderOffscreenForTesting(",
+            "XCTAssertGreaterThan(success.commandID, failedCommandID)",
+            "success.commandBuffer.waitUntilCompleted()",
+            "XCTAssertEqual(success.commandBuffer.status, .completed)",
+            "failure after real recovery",
+        ]:
+            self.assertIn(token, lifecycle_body)
+        self.assertGreaterEqual(lifecycle_body.count("synchronizePreview(renderer:"), 2)
+        self.assertNotIn("renderer.rejectionHandler?(", lifecycle_body)
+        self.assertNotIn("simulateCommandSuccessForTesting", lifecycle_body)
+        completed = lifecycle_body.index("success.commandBuffer.waitUntilCompleted()")
+        self.assertLess(completed, lifecycle_body.index(
+            'XCTAssertEqual(model.status, .ready(recipeID: "test.A"))', completed))
 
         app = (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8")
         for token in [
@@ -699,6 +720,10 @@ class SourceContractTests(unittest.TestCase):
             "private func notifyValidFrame()", "DispatchQueue.main.async", "guard renderingEnabled",
         ]:
             self.assertIn(token, renderer)
+        offscreen = renderer[renderer.index("final class PreviewOffscreenRender"):]
+        offscreen = offscreen[:offscreen.index("extension MetalPreviewRenderer")]
+        self.assertIn("let commandID: UInt64", offscreen)
+        self.assertIn("commandID: state.commandID", renderer)
         camera = (HERE / "Sources/UI/CameraViewModel.swift").read_text(encoding="utf-8")
         recipe = (HERE / "Sources/Recipe/Daylight250D.swift").read_text(encoding="utf-8")
         engine = (HERE / "Sources/Engine/EngineClient.swift").read_text(encoding="utf-8")
@@ -707,13 +732,14 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn('spk_render(session, "full"', engine)
         camera_tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
         capture_test = camera_tests[camera_tests.index(
-            "func testPreviewRendererInitializationFailureKeeps12MPCaptureAvailable()"):]
+            "func testPreviewRendererInitializationFailureKeepsCaptureAssemblyAndProcessingAvailable()"):]
         for token in [
             "assembleCameraPreview(", "throw PreviewRendererError.missingLibrary",
             "XCTAssertNil(preview.renderer)", "XCTAssertTrue(model.ready)",
             "try await model.shutter(orientation: .portrait)",
             "XCTAssertEqual(dimensions.width, 4032)", "XCTAssertEqual(dimensions.height, 3024)",
-            "XCTAssertEqual(processor.savedAssetIDs.count, 1)",
+            "XCTAssertEqual(processor.savedAssetIDs.count, 1)", "not a hardware capability check",
+            "Real 12 MP device capture remains a separate acceptance test",
         ]:
             self.assertIn(token, capture_test)
 
@@ -764,7 +790,18 @@ class SourceContractTests(unittest.TestCase):
         renderer = (HERE / "Sources/Preview/MetalPreviewRenderer.swift").read_text(encoding="utf-8")
         self.assertNotIn("func isRejectionDeliveryCurrent", renderer)
         self.assertNotIn("func isValidFrameDeliveryCurrent", renderer)
-        self.assertIn("private func applyRenderingEnabledLocked(_ enabled: Bool) -> Bool", renderer)
+        self.assertIn("private struct RenderingUpdate", renderer)
+        signature = "private func applyRenderingEnabledLocked(_ enabled: Bool) -> RenderingUpdate"
+        self.assertIn(signature, renderer)
+        apply = renderer[renderer.index(signature):]
+        apply = apply[:apply.index("// Explicit housekeeping only")]
+        for token in [
+            "guard renderingEnabled != enabled else", "renderingEnabled = enabled",
+            "latest = nil", "rejectionToken += 1", "if let currentRejection = lastRejection",
+            "makeRejectionDeliveryLocked(reason: currentRejection)", "shouldNotifyRecovery: true",
+        ]:
+            self.assertIn(token, apply)
+        self.assertLess(apply.index("rejectionToken += 1"), apply.index("if let currentRejection = lastRejection"))
         for name, validation, mutation in [
             ("commitRejectionDelivery", "lastRejection == reason", "model.rejectInput(reason: reason)"),
             ("commitValidFrameDelivery", "lastRejection == nil", "model.recoverInput()"),
@@ -778,8 +815,22 @@ class SourceContractTests(unittest.TestCase):
             self.assertLess(body.index("pauseDeliveryCommitForTesting()"), body.index(mutation))
             self.assertLess(body.index(mutation), body.index("applyRenderingEnabledLocked(model.metalRendererEnabled)"))
             self.assertLess(body.index("applyRenderingEnabledLocked(model.metalRendererEnabled)"), final_unlock)
-            self.assertLess(final_unlock, body.index("requestDraw()"))
+            self.assertLess(final_unlock, body.index("notifyRenderingUpdate(update)"))
             self.assertNotIn("setRenderingEnabled(", body)
+            self.assertNotIn("notifyRejection(", body)
+            self.assertNotIn("notifyValidFrame(", body)
+        set_enabled = renderer[renderer.index("func setRenderingEnabled(_ enabled: Bool)"):]
+        set_enabled = set_enabled[:set_enabled.index(signature)]
+        self.assertLess(set_enabled.index("applyRenderingEnabledLocked(enabled)"), set_enabled.index("lock.unlock()"))
+        self.assertLess(set_enabled.index("lock.unlock()"), set_enabled.index("notifyRenderingUpdate(update)"))
+        notify = renderer[renderer.index("private func notifyRenderingUpdate"):]
+        notify = notify[:notify.index("// Explicit housekeeping only")]
+        for token in [
+            "if let rejection = update.rejection", "notifyRejection(rejection)",
+            "else if update.shouldNotifyRecovery", "notifyValidFrame()",
+            "if update.shouldDraw", "requestDraw()",
+        ]:
+            self.assertIn(token, notify)
         tests = (HERE / "Tests/CameraPreviewModelTests.swift").read_text(encoding="utf-8")
         for token in [
             "installDeliveryCommitGateForTesting", "installCameraEventSignalForTesting",

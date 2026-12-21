@@ -424,7 +424,9 @@ final class CameraViewModelTests: XCTestCase {
         XCTAssertTrue(coordinator.jobs.isEmpty)
     }
 
-    func testPreviewRendererInitializationFailureKeeps12MPCaptureAvailable() async throws {
+    func testPreviewRendererInitializationFailureKeepsCaptureAssemblyAndProcessingAvailable() async throws {
+        // CameraDrivingSpy proves only coordination: its 4032×3024 Data([1]) input is a stub,
+        // not a hardware capability check. Real 12 MP device capture remains a separate acceptance test.
         let suite = "FilmCameraTests.Settings.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let root = temporaryJobRoot()
