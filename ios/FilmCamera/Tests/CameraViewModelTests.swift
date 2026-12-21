@@ -7,19 +7,37 @@ import XCTest
 private final class AssemblyGate: @unchecked Sendable {
     private let lock = NSLock()
     private var released = false
-    private var waiting: CheckedContinuation<Void, Never>?
+    private var waiting: CheckedContinuation<Void, Error>?
 
-    func wait() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if released {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                waiting = continuation
-                lock.unlock()
-            }
+    func wait() async throws {
+        try await withTestTimeout("AssemblyGate.wait") {
+            try await self.awaitRelease()
         }
+    }
+
+    private func awaitRelease() async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if released {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    waiting = continuation
+                    lock.unlock()
+                }
+            }
+        }, onCancel: {
+            self.cancelWait()
+        })
+    }
+
+    private func cancelWait() {
+        lock.lock()
+        let continuation = waiting
+        waiting = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
     }
 
     func release() {
@@ -48,11 +66,11 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
     private var starts = 0
     private var stops = 0
     private var startReleased = false
-    private var startWaiting: CheckedContinuation<Void, Never>?
-    private var startObserver: CheckedContinuation<Void, Never>?
+    private var startWaiting: CheckedContinuation<Void, Error>?
+    private var startObserver: CheckedContinuation<Void, Error>?
     private var captureReleased = false
-    private var captureWaiting: CheckedContinuation<Void, Never>?
-    private var captureObserver: CheckedContinuation<Void, Never>?
+    private var captureWaiting: CheckedContinuation<Void, Error>?
+    private var captureObserver: CheckedContinuation<Void, Error>?
 
     init(startError: Error? = nil, holdStart: Bool = false, holdCapture: Bool = false) {
         self.startError = startError
@@ -72,17 +90,35 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
     var startCount: Int { lock.lock(); defer { lock.unlock() }; return starts }
     var stopCount: Int { lock.lock(); defer { lock.unlock() }; return stops }
 
-    func waitUntilStartCalled() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if starts > 0 {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                startObserver = continuation
-                lock.unlock()
-            }
+    func waitUntilStartCalled() async throws {
+        try await withTestTimeout("CameraDrivingSpy.waitUntilStartCalled") {
+            try await self.awaitStartCall()
         }
+    }
+
+    private func awaitStartCall() async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if starts > 0 {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    startObserver = continuation
+                    lock.unlock()
+                }
+            }
+        }, onCancel: {
+            self.cancelStartObserver()
+        })
+    }
+
+    private func cancelStartObserver() {
+        lock.lock()
+        let continuation = startObserver
+        startObserver = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
     }
 
     func releaseStart() {
@@ -94,17 +130,35 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         continuation?.resume()
     }
 
-    func waitUntilCaptureCalled() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if captures > 0 {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                captureObserver = continuation
-                lock.unlock()
-            }
+    func waitUntilCaptureCalled() async throws {
+        try await withTestTimeout("CameraDrivingSpy.waitUntilCaptureCalled") {
+            try await self.awaitCaptureCall()
         }
+    }
+
+    private func awaitCaptureCall() async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if captures > 0 {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    captureObserver = continuation
+                    lock.unlock()
+                }
+            }
+        }, onCancel: {
+            self.cancelCaptureObserver()
+        })
+    }
+
+    private func cancelCaptureObserver() {
+        lock.lock()
+        let continuation = captureObserver
+        captureObserver = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
     }
 
     func releaseCapture() {
@@ -124,7 +178,20 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         lock.unlock()
         observer?.resume()
         if holdStart {
-            await withCheckedContinuation { continuation in
+            try await waitForStartRelease()
+        }
+        if let startError { throw startError }
+    }
+
+    private func waitForStartRelease() async throws {
+        try await withTestTimeout("CameraDrivingSpy.start release") {
+            try await self.awaitStartRelease()
+        }
+    }
+
+    private func awaitStartRelease() async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
                 if startReleased {
                     lock.unlock()
@@ -134,8 +201,17 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
                     lock.unlock()
                 }
             }
-        }
-        if let startError { throw startError }
+        }, onCancel: {
+            self.cancelStartHold()
+        })
+    }
+
+    private func cancelStartHold() {
+        lock.lock()
+        let continuation = startWaiting
+        startWaiting = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
     }
 
     func stop() async {
@@ -160,7 +236,24 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         lock.unlock()
         observer?.resume()
         if holdCapture {
-            await withCheckedContinuation { continuation in
+            try await waitForCaptureRelease()
+        }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("\(id.uuidString).heic")
+        try Data([1]).write(to: url, options: .atomic)
+        return CapturedSource(id: id, url: url, settings: settings, recipeID: recipeID, grainSeed: grainSeed,
+                              codec: "heic", width: 4032, height: 3024, createdAt: Date())
+    }
+
+    private func waitForCaptureRelease() async throws {
+        try await withTestTimeout("CameraDrivingSpy.capture release") {
+            try await self.awaitCaptureRelease()
+        }
+    }
+
+    private func awaitCaptureRelease() async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
                 if captureReleased {
                     lock.unlock()
@@ -170,12 +263,17 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
                     lock.unlock()
                 }
             }
-        }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let url = root.appendingPathComponent("\(id.uuidString).heic")
-        try Data([1]).write(to: url, options: .atomic)
-        return CapturedSource(id: id, url: url, settings: settings, recipeID: recipeID, grainSeed: grainSeed,
-                              codec: "heic", width: 4032, height: 3024, createdAt: Date())
+        }, onCancel: {
+            self.cancelCaptureHold()
+        })
+    }
+
+    private func cancelCaptureHold() {
+        lock.lock()
+        let continuation = captureWaiting
+        captureWaiting = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
     }
 }
 
@@ -187,27 +285,68 @@ private struct ImmediatePreviewAssetPreparer: PreviewAssetPreparing {
     }
 }
 
+private struct SelectionPreviewLoad: Equatable, Sendable {
+    let requestedID: String
+    let persistedID: String?
+}
+
 private actor SelectionPreviewAssetPreparer: PreviewAssetPreparing {
-    private var requestedIDs: [String] = []
-    private var waiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private let defaults: UserDefaults
+    private let selectionKey: String
+    private var loads: [SelectionPreviewLoad] = []
+    private var waiters: [(id: UUID, target: Int, continuation: CheckedContinuation<Void, Error>)] = []
+
+    init(defaults: UserDefaults, selectionKey: String) {
+        self.defaults = defaults
+        self.selectionKey = selectionKey
+    }
 
     func load(recipeID: String) async throws -> PreviewAsset {
-        requestedIDs.append(recipeID)
-        let ready = waiters.filter { $0.target <= requestedIDs.count }
-        waiters.removeAll { $0.target <= requestedIDs.count }
+        let persistedID = defaults.string(forKey: selectionKey)
+        loads.append(SelectionPreviewLoad(
+            requestedID: recipeID,
+            persistedID: persistedID
+        ))
+        let ready = waiters.filter { $0.target <= loads.count }
+        waiters.removeAll { $0.target <= loads.count }
         for waiter in ready { waiter.continuation.resume() }
         throw RecipeError.invalidResource("selection counting test")
     }
 
-    func waitForLoadCount(_ target: Int) async {
-        if requestedIDs.count >= target { return }
-        await withCheckedContinuation { continuation in
-            waiters.append((target: target, continuation: continuation))
+    func waitForLoadCount(_ target: Int) async throws {
+        try await withTestTimeout("SelectionPreviewAssetPreparer.waitForLoadCount(\(target))") {
+            try await self.awaitLoadCount(target)
         }
     }
 
+    private func awaitLoadCount(_ target: Int) async throws {
+        if loads.count >= target { return }
+        let id = UUID()
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                if loads.count >= target {
+                    continuation.resume()
+                } else {
+                    waiters.append((id: id, target: target, continuation: continuation))
+                }
+            }
+        }, onCancel: {
+            Task { await self.cancelWaiter(id) }
+        })
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
     func loadCount() -> Int {
-        requestedIDs.count
+        loads.count
+    }
+
+    func recordedLoads() -> [SelectionPreviewLoad] {
+        loads
     }
 }
 
@@ -239,13 +378,17 @@ final class CameraViewModelTests: XCTestCase {
         settings.update(exposureCompensationEV: 1.0, grainEnabled: false, halationEnabled: true)
         let camera = CameraDrivingSpy()
         let processor = ProcessingSpy(holdUntilCancel: true)
+        defer {
+            camera.releaseCapture()
+            processor.cancel()
+        }
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
         let model = CameraViewModel(settings: settings, camera: camera, coordinator: coordinator)
         await model.start()
         try await model.shutter(orientation: .portrait)
-        await processor.waitUntilStarted()
-        await processor.waitUntilFirstHold()
+        try await processor.waitUntilStarted()
+        try await processor.waitUntilFirstHold()
         XCTAssertEqual(camera.capturedSettings.last?.exposureCompensationEV, 1.0)
         XCTAssertEqual(camera.capturedSettings.last?.grainEnabled, false)
         XCTAssertEqual(camera.capturedSeeds.count, 1)
@@ -299,14 +442,14 @@ final class CameraViewModelTests: XCTestCase {
         await model.start()
 
         let shutter = Task { try await model.shutter(orientation: .portrait) }
-        await camera.waitUntilCaptureCalled()
+        try await camera.waitUntilCaptureCalled()
         model.selectRecipe("original.portrait_400")
         settings.update(exposureCompensationEV: -1.25, grainEnabled: true, halationEnabled: false)
         let seedSnapshot = try XCTUnwrap(camera.capturedSeeds.first)
         camera.releaseCapture()
         try await shutter.value
         let job = try XCTUnwrap(coordinator.jobs.first)
-        await processor.waitUntilFirstHold()
+        try await processor.waitUntilFirstHold()
         processor.releaseFirst()
         await coordinator.drainForTesting()
 
@@ -396,6 +539,7 @@ final class CameraViewModelTests: XCTestCase {
         _ = try makeJob(state: .queued, store: store, inboxRoot: inbox)
         let camera = CameraDrivingSpy(startError: CaptureError.cameraPermissionDenied)
         let processor = ProcessingSpy(holdUntilCancel: true)
+        defer { processor.cancel() }
         let coordinator = RenderCoordinator(store: store, processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
         let model = CameraViewModel(settings: try makeSettingsStore(defaults: defaults), camera: camera, coordinator: coordinator)
@@ -420,14 +564,15 @@ final class CameraViewModelTests: XCTestCase {
                                     camera: camera, coordinator: coordinator)
         let phases = CameraPhaseController()
         let gate = AssemblyGate()
+        defer { gate.release() }
 
         phases.update(.background)
         let assembly = Task {
-            await gate.wait()
+            try await gate.wait()
             await phases.attach(model)
         }
         gate.release()
-        await assembly.value
+        try await assembly.value
 
         XCTAssertEqual(camera.startCount, 0)
         XCTAssertFalse(model.ready)
@@ -437,6 +582,7 @@ final class CameraViewModelTests: XCTestCase {
         let root = temporaryJobRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let camera = CameraDrivingSpy(holdStart: true)
+        defer { camera.releaseStart() }
         let processor = ProcessingSpy()
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
@@ -444,9 +590,9 @@ final class CameraViewModelTests: XCTestCase {
                                     camera: camera, coordinator: coordinator)
 
         let start = Task { await model.start() }
-        await camera.waitUntilStartCalled()
+        try await camera.waitUntilStartCalled()
         let background = Task { await model.background() }
-        await processor.waitUntilCancelled()
+        try await processor.waitUntilCancelled()
         camera.releaseStart()
         await start.value
         await background.value
@@ -489,6 +635,7 @@ final class CameraViewModelTests: XCTestCase {
         let renderer = try MetalPreviewRenderer(device: device)
         renderer.setRenderingEnabled(false)
         let camera = CameraDrivingSpy(holdStart: true)
+        defer { camera.releaseStart() }
         let coordinator = RenderCoordinator(
             store: JobStore(root: root),
             processor: ProcessingSpy(),
@@ -503,7 +650,7 @@ final class CameraViewModelTests: XCTestCase {
         let attach = Task {
             await phases.attach(model, previewModel: previewModel, renderer: renderer)
         }
-        await camera.waitUntilStartCalled()
+        try await camera.waitUntilStartCalled()
 
         phases.update(.inactive)
         camera.releaseStart()
@@ -528,6 +675,10 @@ final class CameraViewModelTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let camera = CameraDrivingSpy()
         let processor = ProcessingSpy(holdFirstAtStage: stage)
+        defer {
+            processor.releaseFirst()
+            processor.cancel()
+        }
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
         let model = CameraViewModel(settings: try makeSettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
@@ -535,9 +686,9 @@ final class CameraViewModelTests: XCTestCase {
         await model.start()
         try await model.shutter(orientation: .portrait)
         let id = try XCTUnwrap(camera.capturedSourceIDs.first)
-        await processor.waitUntilStarted()
-        if stage == .photos { await processor.waitUntilFirstPhotosSave() }
-        await processor.waitUntilFirstHold()
+        try await processor.waitUntilStarted()
+        if stage == .photos { try await processor.waitUntilFirstPhotosSave() }
+        try await processor.waitUntilFirstHold()
 
         // An inactive → active transition does not interrupt the in-flight process.
         await model.foreground()
@@ -712,7 +863,8 @@ final class CameraViewModelTests: XCTestCase {
         let coordinator = RenderCoordinator(
             store: JobStore(root: root), processor: processor, memory: MemoryPolicySpy(allowed: true)
         )
-        let preparer = SelectionPreviewAssetPreparer()
+        let selectionKey = "FilmCamera.selectedRecipe.v1"
+        let preparer = SelectionPreviewAssetPreparer(defaults: defaults, selectionKey: selectionKey)
         let previewModel = CameraPreviewModel(
             requestedRecipeID: recipeStore.defaultRecipeID,
             recipeStore: recipeStore,
@@ -727,21 +879,37 @@ final class CameraViewModelTests: XCTestCase {
             ["日光 250D", "人像 400", "灯光 500T"]
         )
 
+        model.selectRecipe("original.portrait_400")
+        try await preparer.waitForLoadCount(1)
+        let loadCountBeforeInvalidSelection = await preparer.loadCount()
+        XCTAssertEqual(loadCountBeforeInvalidSelection, 1)
+        XCTAssertEqual(settings.selectedRecipeID, "original.portrait_400")
+        XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.portrait_400")
+        XCTAssertEqual(previewModel.requestedRecipeID, "original.portrait_400")
+        XCTAssertEqual(settings.settings, settingsSnapshot)
+        XCTAssertEqual(defaults.data(forKey: "FilmCamera.captureSettings.v1"), captureData)
+
         model.selectRecipe("original.not_in_catalog")
 
-        XCTAssertEqual(settings.selectedRecipeID, "original.daylight_250d")
-        XCTAssertEqual(previewModel.requestedRecipeID, "original.daylight_250d")
+        XCTAssertEqual(settings.selectedRecipeID, "original.portrait_400")
+        XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.portrait_400")
+        XCTAssertEqual(previewModel.requestedRecipeID, "original.portrait_400")
         XCTAssertEqual(model.banner, "未知 recipe ID：original.not_in_catalog")
         let invalidLoadCount = await preparer.loadCount()
-        XCTAssertEqual(invalidLoadCount, 0)
+        XCTAssertEqual(invalidLoadCount, loadCountBeforeInvalidSelection)
         try await model.shutter(orientation: .portrait)
         await coordinator.drainForTesting()
-        XCTAssertEqual(camera.capturedRecipeIDs, ["original.daylight_250d"])
+        let finalLoadCount = await preparer.loadCount()
+        XCTAssertEqual(finalLoadCount, loadCountBeforeInvalidSelection)
+        XCTAssertEqual(settings.selectedRecipeID, "original.portrait_400")
+        XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.portrait_400")
+        XCTAssertEqual(previewModel.requestedRecipeID, "original.portrait_400")
+        XCTAssertEqual(camera.capturedRecipeIDs, ["original.portrait_400"])
         XCTAssertEqual(camera.capturedSettings, [settingsSnapshot])
         XCTAssertEqual(settings.settings, settingsSnapshot)
         XCTAssertEqual(defaults.data(forKey: "FilmCamera.captureSettings.v1"), captureData)
         let job = try XCTUnwrap(coordinator.jobs.first)
-        XCTAssertEqual(job.source.recipeID, "original.daylight_250d")
+        XCTAssertEqual(job.source.recipeID, "original.portrait_400")
         XCTAssertEqual(job.source.settings, settingsSnapshot)
         XCTAssertEqual(job.state, .failed)
     }
@@ -764,7 +932,8 @@ final class CameraViewModelTests: XCTestCase {
         let coordinator = RenderCoordinator(
             store: JobStore(root: root), processor: processor, memory: MemoryPolicySpy(allowed: true)
         )
-        let preparer = SelectionPreviewAssetPreparer()
+        let selectionKey = "FilmCamera.selectedRecipe.v1"
+        let preparer = SelectionPreviewAssetPreparer(defaults: defaults, selectionKey: selectionKey)
         let previewModel = CameraPreviewModel(
             requestedRecipeID: recipeStore.defaultRecipeID,
             recipeStore: recipeStore,
@@ -783,15 +952,25 @@ final class CameraViewModelTests: XCTestCase {
         XCTAssertEqual(settings.selectedRecipeID, "original.portrait_400")
         XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.portrait_400")
         XCTAssertEqual(previewModel.requestedRecipeID, "original.portrait_400")
-        await preparer.waitForLoadCount(1)
+        try await preparer.waitForLoadCount(1)
         XCTAssertEqual(coordinator.jobs.first?.source, queuedSource)
         XCTAssertEqual(settings.settings, settingsSnapshot)
 
         model.selectRecipe("original.tungsten_500t")
-        await preparer.waitForLoadCount(2)
+        try await preparer.waitForLoadCount(2)
         model.selectRecipe("original.tungsten_500t")
-        await preparer.waitForLoadCount(3)
+        try await preparer.waitForLoadCount(3)
 
+        let expectedLoads = [
+            SelectionPreviewLoad(requestedID: "original.portrait_400", persistedID: "original.portrait_400"),
+            SelectionPreviewLoad(requestedID: "original.tungsten_500t", persistedID: "original.tungsten_500t"),
+            SelectionPreviewLoad(requestedID: "original.tungsten_500t", persistedID: "original.tungsten_500t"),
+        ]
+        let recordedLoads = await preparer.recordedLoads()
+        XCTAssertEqual(recordedLoads, expectedLoads)
+        for load in recordedLoads {
+            XCTAssertEqual(load.persistedID, load.requestedID)
+        }
         let finalLoadCount = await preparer.loadCount()
         XCTAssertEqual(finalLoadCount, 3)
         XCTAssertEqual(settings.selectedRecipeID, "original.tungsten_500t")

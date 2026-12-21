@@ -1134,6 +1134,7 @@ class SourceContractTests(unittest.TestCase):
         ]
         positions = [selection.index(token) for token in ordered]
         self.assertEqual(sorted(positions), positions)
+        self.assertNotIn("defaultRecipeID", selection)
 
         model = (HERE / "Sources/UI/CameraViewModel.swift").read_text(encoding="utf-8")
         self.assertIn("var recipeStore: RecipeStore { settings.recipeStore }", model)
@@ -1144,6 +1145,7 @@ class SourceContractTests(unittest.TestCase):
                         select.index("previewModel?.select(recipeID)"))
         self.assertIn("catch", select)
         self.assertIn("banner = String(describing: error)", select)
+        self.assertNotIn("defaultRecipeID", select)
         shutter = model[model.index("func shutter(orientation:"):model.index("func background() async")]
         snapshot_order = [
             "let settingsSnapshot = settings.settings",
@@ -1253,6 +1255,107 @@ class SourceContractTests(unittest.TestCase):
             renderer_tests,
         )
 
+
+    def test_final_review_controlled_continuation_waits_time_out_and_clean_up(self):
+        support = (HERE / "Tests/TestJobSupport.swift").read_text(encoding="utf-8")
+        camera = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "enum TestWaitError", "case timeout(String)", "ContinuousClock",
+            "func withTestTimeout", "withTaskCancellationHandler", "tasks.forEach { $0.cancel() }",
+        ]:
+            self.assertIn(token, support)
+        for text in [support, camera]:
+            self.assertNotIn("withCheckedContinuation {", text)
+            self.assertNotRegex(text, r"(?i)Task\.sleep|Thread\.sleep")
+
+        def method(text, name):
+            start = text.index(f"func {name}(")
+            return text[start:text.index("\n    }", start)]
+
+        for name in [
+            "wait", "waitUntilStartCalled", "waitUntilCaptureCalled",
+            "waitForStartRelease", "waitForCaptureRelease", "waitForLoadCount",
+        ]:
+            self.assertIn("withTestTimeout(", method(camera, name), name)
+        for name in [
+            "waitUntilStarted", "waitUntilFirstHold", "waitUntilFirstPhotosSave",
+            "waitUntilCancelled", "hold",
+        ]:
+            self.assertIn("withTestTimeout(", method(support, name), name)
+        self.assertEqual(6, camera.count("withCheckedThrowingContinuation"))
+        self.assertEqual(6, camera.count("withTaskCancellationHandler"))
+        self.assertEqual(6, support.count("withCheckedThrowingContinuation"))
+        self.assertGreaterEqual(support.count("withTaskCancellationHandler"), 6)
+        for text in [support, camera]:
+            self.assertIn("resume(throwing: CancellationError())", text)
+
+    def test_final_review_invalid_selection_starts_from_persisted_portrait(self):
+        recipe = (HERE / "Tests/RecipeAndSettingsTests.swift").read_text(encoding="utf-8")
+        name = "testUnknownSelectionThrowsWithoutChangingRecipeOrCaptureSettings"
+        start = recipe.index(f"func {name}()")
+        body = recipe[start:recipe.index("\n    }", start)]
+        legal = 'try settings.selectRecipe("original.portrait_400")'
+        self.assertIn(legal, body)
+        self.assertLess(body.index(legal), body.index("XCTAssertThrowsError"))
+        for token in [
+            'XCTAssertEqual(settings.selectedRecipeID, "original.portrait_400")',
+            'XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.portrait_400")',
+            "XCTAssertEqual(settings.settings, settingsSnapshot)",
+            'XCTAssertEqual(defaults.data(forKey: "FilmCamera.captureSettings.v1"), captureData)',
+        ]:
+            self.assertIn(token, body)
+
+        camera = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+        name = "testInvalidSelectionKeepsPreviewShutterAndCaptureSettings"
+        start = camera.index(f"func {name}()")
+        body = camera[start:camera.index("\n    func ", start + 1)]
+        legal = 'model.selectRecipe("original.portrait_400")'
+        invalid = 'model.selectRecipe("original.not_in_catalog")'
+        self.assertLess(body.index(legal), body.index(invalid))
+        self.assertLess(body.index(legal), body.index("let loadCountBeforeInvalidSelection"))
+        for token in [
+            "try await preparer.waitForLoadCount(1)",
+            "let loadCountBeforeInvalidSelection = await preparer.loadCount()",
+            'XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.portrait_400")',
+            'XCTAssertEqual(settings.selectedRecipeID, "original.portrait_400")',
+            'XCTAssertEqual(previewModel.requestedRecipeID, "original.portrait_400")',
+            "XCTAssertEqual(invalidLoadCount, loadCountBeforeInvalidSelection)",
+            "XCTAssertEqual(finalLoadCount, loadCountBeforeInvalidSelection)",
+            'XCTAssertEqual(camera.capturedRecipeIDs, ["original.portrait_400"])',
+            'XCTAssertEqual(job.source.recipeID, "original.portrait_400")',
+            "XCTAssertEqual(camera.capturedSettings, [settingsSnapshot])",
+            "XCTAssertEqual(job.source.settings, settingsSnapshot)",
+            'XCTAssertEqual(defaults.data(forKey: "FilmCamera.captureSettings.v1"), captureData)',
+        ]:
+            self.assertIn(token, body)
+
+    def test_final_review_preview_spy_observes_persistence_at_every_load_entry(self):
+        tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+        start = tests.index("private actor SelectionPreviewAssetPreparer")
+        spy = tests[start:tests.index("\n}\n\n@MainActor", start)]
+        for token in [
+            "SelectionPreviewLoad", "private let defaults: UserDefaults",
+            "private let selectionKey: String", "init(defaults: UserDefaults, selectionKey: String)",
+            "let persistedID = defaults.string(forKey: selectionKey)",
+            "loads.append", "func recordedLoads() -> [SelectionPreviewLoad]",
+        ]:
+            self.assertIn(token, spy)
+        load = spy[spy.index("func load(recipeID:"):spy.index("func waitForLoadCount")]
+        self.assertLess(load.index("defaults.string(forKey: selectionKey)"), load.index("loads.append"))
+        self.assertLess(load.index("loads.append"), load.index("throw RecipeError.invalidResource"))
+
+        name = "testEveryValidSelectionPersistsBeforeOnePreviewLoadWithoutRewritingQueuedJob"
+        start = tests.index(f"func {name}()")
+        body = tests[start:tests.index("\n    }", start)]
+        for token in [
+            'let selectionKey = "FilmCamera.selectedRecipe.v1"',
+            "SelectionPreviewAssetPreparer(defaults: defaults, selectionKey: selectionKey)",
+            "try await preparer.waitForLoadCount(1)", "try await preparer.waitForLoadCount(2)",
+            "try await preparer.waitForLoadCount(3)", "let recordedLoads = await preparer.recordedLoads()",
+            "XCTAssertEqual(recordedLoads, expectedLoads)", "XCTAssertEqual(finalLoadCount, 3)",
+        ]:
+            self.assertIn(token, body)
+        self.assertEqual(3, body.count("SelectionPreviewLoad(requestedID:"))
 
     def test_phase4_task7_manual_macos_ci_contract(self):
         test_path = HERE / "tools/test_ios_recipe_workflow.py"

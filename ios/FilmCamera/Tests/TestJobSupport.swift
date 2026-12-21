@@ -1,6 +1,101 @@
 import Foundation
 @testable import FilmCamera
 
+enum TestWaitError: Error, CustomStringConvertible {
+    case timeout(String)
+
+    var description: String {
+        switch self {
+        case .timeout(let label):
+            return "Timed out waiting for \(label)"
+        }
+    }
+}
+
+private final class TestTimeoutState<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+    private var result: Result<Value, Error>?
+    private var tasks: [Task<Void, Never>] = []
+    private var completed = false
+
+    func add(_ task: Task<Void, Never>) {
+        lock.lock()
+        if completed {
+            lock.unlock()
+            task.cancel()
+        } else {
+            tasks.append(task)
+            lock.unlock()
+        }
+    }
+
+    func complete(with result: Result<Value, Error>) {
+        lock.lock()
+        guard !completed else {
+            lock.unlock()
+            return
+        }
+        completed = true
+        self.result = result
+        let continuation = self.continuation
+        self.continuation = nil
+        if continuation != nil { self.result = nil }
+        let tasks = self.tasks
+        self.tasks.removeAll()
+        lock.unlock()
+
+        tasks.forEach { $0.cancel() }
+        continuation?.resume(with: result)
+    }
+
+    func wait() async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if let result {
+                self.result = nil
+                lock.unlock()
+                continuation.resume(with: result)
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+    }
+}
+
+func withTestTimeout<Value: Sendable>(
+    _ label: String,
+    after timeout: Duration = .seconds(5),
+    operation: @escaping @Sendable () async throws -> Value
+) async throws -> Value {
+    let state = TestTimeoutState<Value>()
+    let operationTask = Task {
+        do {
+            state.complete(with: .success(try await operation()))
+        } catch {
+            state.complete(with: .failure(error))
+        }
+    }
+    state.add(operationTask)
+    let timeoutTask = Task {
+        let clock = ContinuousClock()
+        do {
+            try await clock.sleep(until: clock.now + timeout)
+        } catch {
+            return
+        }
+        state.complete(with: .failure(TestWaitError.timeout(label)))
+    }
+    state.add(timeoutTask)
+
+    return try await withTaskCancellationHandler(operation: {
+        try await state.wait()
+    }, onCancel: {
+        state.complete(with: .failure(CancellationError()))
+    })
+}
+
 func temporaryJobRoot() -> URL {
     FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
 }
@@ -53,10 +148,10 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
     private var cancelledOperations = Set<UUID>()
     private var nextError: Error?
     private var waiting: CheckedContinuation<Void, Error>?
-    private var startObserver: CheckedContinuation<Void, Never>?
-    private var holdObserver: CheckedContinuation<Void, Never>?
-    private var photosObserver: CheckedContinuation<Void, Never>?
-    private var cancelObserver: CheckedContinuation<Void, Never>?
+    private var startObserver: CheckedContinuation<Void, Error>?
+    private var holdObserver: CheckedContinuation<Void, Error>?
+    private var photosObserver: CheckedContinuation<Void, Error>?
+    private var cancelObserver: CheckedContinuation<Void, Error>?
     private var holdCount = 0
     private var cancelCount = 0
 
@@ -86,56 +181,128 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         afterPrepare?()
     }
 
-    func waitUntilStarted() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if maximum > 0 {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                startObserver = continuation
-                lock.unlock()
-            }
+    func waitUntilStarted() async throws {
+        try await withTestTimeout("ProcessingSpy.waitUntilStarted") {
+            try await self.awaitStart()
         }
     }
 
-    func waitUntilFirstHold() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if holdCount > 0 {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                holdObserver = continuation
-                lock.unlock()
+    private func awaitStart() async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if maximum > 0 {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    startObserver = continuation
+                    lock.unlock()
+                }
             }
+        }, onCancel: {
+            self.cancelStartObserver()
+        })
+    }
+
+    private func cancelStartObserver() {
+        lock.lock()
+        let continuation = startObserver
+        startObserver = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
+    }
+
+    func waitUntilFirstHold() async throws {
+        try await withTestTimeout("ProcessingSpy.waitUntilFirstHold") {
+            try await self.awaitHoldObserver()
         }
     }
 
-    func waitUntilFirstPhotosSave() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if !recordedAssetIDs.isEmpty {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                photosObserver = continuation
-                lock.unlock()
+    private func awaitHoldObserver() async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if holdCount > 0 {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    holdObserver = continuation
+                    lock.unlock()
+                }
             }
+        }, onCancel: {
+            self.cancelHoldObserver()
+        })
+    }
+
+    private func cancelHoldObserver() {
+        lock.lock()
+        let continuation = holdObserver
+        holdObserver = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
+    }
+
+    func waitUntilFirstPhotosSave() async throws {
+        try await withTestTimeout("ProcessingSpy.waitUntilFirstPhotosSave") {
+            try await self.awaitPhotosSave()
         }
     }
 
-    func waitUntilCancelled() async {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if cancelCount > 0 {
-                lock.unlock()
-                continuation.resume()
-            } else {
-                cancelObserver = continuation
-                lock.unlock()
+    private func awaitPhotosSave() async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if !recordedAssetIDs.isEmpty {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    photosObserver = continuation
+                    lock.unlock()
+                }
             }
+        }, onCancel: {
+            self.cancelPhotosObserver()
+        })
+    }
+
+    private func cancelPhotosObserver() {
+        lock.lock()
+        let continuation = photosObserver
+        photosObserver = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
+    }
+
+    func waitUntilCancelled() async throws {
+        try await withTestTimeout("ProcessingSpy.waitUntilCancelled") {
+            try await self.awaitCancellation()
         }
+    }
+
+    private func awaitCancellation() async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                if cancelCount > 0 {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    cancelObserver = continuation
+                    lock.unlock()
+                }
+            }
+        }, onCancel: {
+            self.cancelCancellationObserver()
+        })
+    }
+
+    private func cancelCancellationObserver() {
+        lock.lock()
+        let continuation = cancelObserver
+        cancelObserver = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
     }
 
     func releaseFirst() {
@@ -146,17 +313,35 @@ final class ProcessingSpy: CaptureProcessing, @unchecked Sendable {
         continuation?.resume()
     }
 
-    private func hold(startObserver: CheckedContinuation<Void, Never>? = nil) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            waiting = continuation
-            holdCount += 1
-            let observer = holdObserver
-            holdObserver = nil
-            lock.unlock()
-            startObserver?.resume()
-            observer?.resume()
+    private func hold(startObserver: CheckedContinuation<Void, Error>? = nil) async throws {
+        try await withTestTimeout("ProcessingSpy.hold") {
+            try await self.awaitHold(startObserver: startObserver)
         }
+    }
+
+    private func awaitHold(startObserver: CheckedContinuation<Void, Error>?) async throws {
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                waiting = continuation
+                holdCount += 1
+                let observer = holdObserver
+                holdObserver = nil
+                lock.unlock()
+                startObserver?.resume()
+                observer?.resume()
+            }
+        }, onCancel: {
+            self.cancelHold()
+        })
+    }
+
+    private func cancelHold() {
+        lock.lock()
+        let continuation = waiting
+        waiting = nil
+        lock.unlock()
+        continuation?.resume(throwing: CancellationError())
     }
 
     func process(_ source: CapturedSource, operation: UUID) async throws -> ProcessedCapture {

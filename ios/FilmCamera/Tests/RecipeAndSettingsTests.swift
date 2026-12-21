@@ -140,6 +140,7 @@ final class RecipeAndSettingsTests: XCTestCase {
         let recipeStore = try RecipeStore(bundle: .main)
         let settings = SettingsStore(defaults: defaults, recipeStore: recipeStore)
         settings.update(exposureCompensationEV: -0.5, grainEnabled: false, halationEnabled: false)
+        try settings.selectRecipe("original.portrait_400")
         let settingsSnapshot = settings.settings
         let captureData = defaults.data(forKey: "FilmCamera.captureSettings.v1")
         let unknown = "original.not_in_catalog"
@@ -147,8 +148,8 @@ final class RecipeAndSettingsTests: XCTestCase {
         XCTAssertThrowsError(try settings.selectRecipe(unknown)) { error in
             XCTAssertEqual(String(describing: error), "未知 recipe ID：\(unknown)")
         }
-        XCTAssertEqual(settings.selectedRecipeID, "original.daylight_250d")
-        XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.daylight_250d")
+        XCTAssertEqual(settings.selectedRecipeID, "original.portrait_400")
+        XCTAssertEqual(defaults.string(forKey: "FilmCamera.selectedRecipe.v1"), "original.portrait_400")
         XCTAssertEqual(settings.settings, settingsSnapshot)
         XCTAssertEqual(defaults.data(forKey: "FilmCamera.captureSettings.v1"), captureData)
     }

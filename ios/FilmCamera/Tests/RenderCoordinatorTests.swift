@@ -140,7 +140,7 @@ final class RenderCoordinatorTests: XCTestCase {
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
         try coordinator.enqueue(try makeSources(count: 1, inboxRoot: inbox)[0])
-        await processor.waitUntilStarted()
+        try await processor.waitUntilStarted()
 
         coordinator.interrupt()
         await coordinator.drainForTesting()
@@ -195,8 +195,8 @@ final class RenderCoordinatorTests: XCTestCase {
                                             memory: MemoryPolicySpy(allowed: true))
         let source = try makeSources(count: 1, inboxRoot: inbox)[0]
         try coordinator.enqueue(source)
-        await processor.waitUntilStarted()
-        await processor.waitUntilFirstHold()
+        try await processor.waitUntilStarted()
+        try await processor.waitUntilFirstHold()
 
         coordinator.interrupt()
         XCTAssertThrowsError(try coordinator.retry(source.id)) { error in
@@ -227,9 +227,9 @@ final class RenderCoordinatorTests: XCTestCase {
                                             memory: MemoryPolicySpy(allowed: true))
         let source = try makeSources(count: 1, inboxRoot: inbox)[0]
         try coordinator.enqueue(source)
-        await processor.waitUntilStarted()
-        await processor.waitUntilFirstPhotosSave()
-        await processor.waitUntilFirstHold()
+        try await processor.waitUntilStarted()
+        try await processor.waitUntilFirstPhotosSave()
+        try await processor.waitUntilFirstHold()
 
         coordinator.interrupt()
         XCTAssertThrowsError(try coordinator.retry(source.id)) { error in
@@ -257,9 +257,9 @@ final class RenderCoordinatorTests: XCTestCase {
                                             memory: MemoryPolicySpy(allowed: true))
         let source = try makeSources(count: 1, inboxRoot: inbox)[0]
         try coordinator.enqueue(source)
-        await processor.waitUntilStarted()
-        await processor.waitUntilFirstPhotosSave()
-        await processor.waitUntilFirstHold()
+        try await processor.waitUntilStarted()
+        try await processor.waitUntilFirstPhotosSave()
+        try await processor.waitUntilFirstHold()
 
         coordinator.interrupt()
         XCTAssertThrowsError(try coordinator.discard(source.id)) { error in
@@ -344,8 +344,8 @@ final class RenderCoordinatorTests: XCTestCase {
         let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
                                             memory: MemoryPolicySpy(allowed: true))
         try coordinator.enqueue(try makeSources(count: 1, inboxRoot: inbox)[0])
-        await processor.waitUntilStarted()
-        await processor.waitUntilFirstHold()
+        try await processor.waitUntilStarted()
+        try await processor.waitUntilFirstHold()
         let before = try XCTUnwrap(coordinator.jobs.first)
 
         XCTAssertThrowsError(try coordinator.restore())
