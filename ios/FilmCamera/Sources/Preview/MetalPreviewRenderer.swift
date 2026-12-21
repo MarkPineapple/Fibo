@@ -83,7 +83,9 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private var generation: UInt64 = 0
     private var lastRejection: String?
     private var rejectionToken: UInt64 = 0
+    private var renderingEnabled = true
     private var rejectionStorage: (@Sendable (String) -> Void)?
+    private var validFrameStorage: (@Sendable () -> Void)?
 
     var rejectionHandler: (@Sendable (String) -> Void)? {
         get {
@@ -96,6 +98,33 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
             rejectionStorage = newValue
             lock.unlock()
         }
+    }
+
+    var validFrameHandler: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return validFrameStorage
+        }
+        set {
+            lock.lock()
+            validFrameStorage = newValue
+            lock.unlock()
+        }
+    }
+
+    func setRenderingEnabled(_ enabled: Bool) {
+        lock.lock()
+        guard renderingEnabled != enabled else {
+            lock.unlock()
+            return
+        }
+        renderingEnabled = enabled
+        latest = nil
+        generation += 1
+        rejectionToken += 1
+        lock.unlock()
+        if enabled { requestDraw() }
     }
 
     // Explicit housekeeping only; no per-frame async closure or frame-state reset.
@@ -156,6 +185,10 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
 
     func activate(_ asset: PreviewAsset) {
         lock.lock()
+        guard self.asset !== asset else {
+            lock.unlock()
+            return
+        }
         self.asset = asset
         generation += 1
         rejectionToken += 1
@@ -180,7 +213,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         DispatchQueue.main.async { [weak self, weak view] in
             guard let self, let view else { return }
             self.updateDrawableSize(for: view)
-            view.setNeedsDisplay()
+            self.requestDraw()
         }
     }
 
@@ -196,18 +229,37 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     }
 
     func consume(_ frame: PreviewFrame) {
+        lock.lock()
+        let renderingEnabled = self.renderingEnabled
+        lock.unlock()
+        guard renderingEnabled else {
+            // PreviewFrame is already validated; recovery does not require retaining GPU mappings.
+            acceptValidFrame(nil)
+            return
+        }
         do {
             let incoming = try makeLatestFrame(frame)
-            lock.lock()
-            latest = incoming
-            generation += 1
-            rejectionToken += 1
-            lastRejection = nil
-            lock.unlock()
-            requestDraw()
+            acceptValidFrame(incoming)
         } catch {
             rejectPreviewFrame(reason: String(describing: error))
         }
+    }
+
+    private func acceptValidFrame(_ incoming: LatestFrame?) {
+        lock.lock()
+        if renderingEnabled, let incoming {
+            latest = incoming
+            generation += 1
+        }
+        let recovered = lastRejection != nil
+        if recovered {
+            rejectionToken += 1
+            lastRejection = nil
+        }
+        let shouldDraw = renderingEnabled && incoming != nil
+        lock.unlock()
+        if recovered { notifyValidFrame() }
+        if shouldDraw { requestDraw() }
     }
 
     func rejectPreviewFrame(reason: String) {
@@ -221,7 +273,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
 
     private func handleCommandFailure(reason: String, commandGeneration: UInt64) {
         lock.lock()
-        guard commandGeneration == generation else {
+        guard renderingEnabled, commandGeneration == generation else {
             lock.unlock()
             return
         }
@@ -252,11 +304,37 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         }
     }
 
+    private func notifyValidFrame() {
+        lock.lock()
+        guard lastRejection == nil, validFrameStorage != nil else {
+            lock.unlock()
+            return
+        }
+        let token = rejectionToken
+        lock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self.rejectionToken == token,
+                  self.lastRejection == nil,
+                  let handler = self.validFrameStorage else {
+                self.lock.unlock()
+                return
+            }
+            self.lock.unlock()
+            handler()
+        }
+    }
+
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        view.setNeedsDisplay()
+        requestDraw()
     }
 
     func draw(in view: MTKView) {
+        lock.lock()
+        let renderingEnabled = self.renderingEnabled
+        lock.unlock()
+        guard renderingEnabled else { return }
         updateDrawableSize(for: view)
         guard let state = snapshot(),
               view.drawableSize.width > 0,
@@ -286,7 +364,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private func snapshot() -> RenderState? {
         lock.lock()
         defer { lock.unlock() }
-        guard let latest, let asset else { return nil }
+        guard renderingEnabled, let latest, let asset else { return nil }
         var uniforms = self.uniforms ?? Self.defaultUniforms(asset: asset)
         uniforms.grainStrength = asset.grainStrength
         uniforms.halationStrength = asset.halationStrength
@@ -318,9 +396,16 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private func requestDraw() {
         lock.lock()
         let view = self.view
+        let renderingEnabled = self.renderingEnabled
         lock.unlock()
-        DispatchQueue.main.async { [weak view] in
-            view?.setNeedsDisplay()
+        guard renderingEnabled else { return }
+        DispatchQueue.main.async { [weak self, weak view] in
+            guard let self, let view else { return }
+            self.lock.lock()
+            let renderingEnabled = self.renderingEnabled
+            self.lock.unlock()
+            guard renderingEnabled else { return }
+            view.setNeedsDisplay()
         }
     }
 

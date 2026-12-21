@@ -5,6 +5,8 @@ import SwiftUI
 struct CameraScreen: View {
     let model: CameraViewModel
     let session: AVCaptureSession
+    let previewModel: CameraPreviewModel
+    let renderer: MetalPreviewRenderer
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var previewOrientation = CameraPreviewOrientationSource()
 
@@ -21,12 +23,30 @@ struct CameraScreen: View {
                 .padding(.horizontal)
                 .frame(minHeight: 44)
 
-                NativeCameraPreview(session: session, orientationSource: previewOrientation)
+                if let asset = previewModel.activeAsset, !previewModel.showsNativePreview {
+                    MetalCameraPreview(
+                        renderer: renderer,
+                        asset: asset,
+                        uniforms: PreviewUniforms.make(
+                            settings: model.settings.settings,
+                            quality: previewModel.quality,
+                            seed: asset.previewSeed
+                        ),
+                        quality: previewModel.quality,
+                        renderingEnabled: previewModel.metalRendererEnabled,
+                        orientationSource: previewOrientation
+                    )
                     .clipShape(Rectangle())
-                    .accessibilityLabel("原生相机取景")
+                    .accessibilityLabel("胶片近似预览")
                     .frame(maxWidth: .infinity, minHeight: 120, maxHeight: .infinity)
+                } else {
+                    NativeCameraPreview(session: session, orientationSource: previewOrientation)
+                        .clipShape(Rectangle())
+                        .accessibilityLabel("原生相机取景")
+                        .frame(maxWidth: .infinity, minHeight: 120, maxHeight: .infinity)
+                }
 
-                Text("原生取景，不代表胶片成片")
+                Text(previewModel.previewMessage)
                     .font(.footnote)
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 44)

@@ -11,6 +11,8 @@ struct FilmCameraApp: App {
 final class CameraPhaseController {
     private var latestPhase: ScenePhase
     private var model: CameraViewModel?
+    private var previewModel: CameraPreviewModel?
+    private var renderer: MetalPreviewRenderer?
     private var phaseTail: Task<Void, Never>?
 
     init(initialPhase: ScenePhase = .active) {
@@ -20,6 +22,11 @@ final class CameraPhaseController {
     func update(_ phase: ScenePhase) {
         latestPhase = phase
         guard let model else { return }
+        // Disable drawing on the scene callback itself, before an async camera stop can wait.
+        if phase == .background, let previewModel { previewModel.background() }
+        if phase == .background || phase == .inactive, let renderer {
+            renderer.setRenderingEnabled(false)
+        }
         let previous = phaseTail
         let task = Task { [weak self] in
             await previous?.value
@@ -32,23 +39,43 @@ final class CameraPhaseController {
     private func apply(_ phase: ScenePhase, to model: CameraViewModel) async {
         switch phase {
         case .background:
+            if let previewModel { previewModel.background() }
+            if let renderer { renderer.setRenderingEnabled(false) }
             await model.background()
         case .active:
+            if let previewModel { previewModel.foreground() }
             await model.foreground()
+            if let renderer {
+                renderer.setRenderingEnabled(previewModel?.metalRendererEnabled ?? false)
+            }
         default:
-            break
+            if let renderer { renderer.setRenderingEnabled(false) }
         }
     }
 
-    func attach(_ model: CameraViewModel) async {
+    func attach(
+        _ model: CameraViewModel,
+        previewModel: CameraPreviewModel? = nil,
+        renderer: MetalPreviewRenderer? = nil
+    ) async {
         guard self.model == nil else { return }
         self.model = model
+        self.previewModel = previewModel
+        self.renderer = renderer
         switch latestPhase {
         case .active:
+            if let previewModel { previewModel.foreground() }
             await model.start()
+            if let renderer {
+                renderer.setRenderingEnabled(previewModel?.metalRendererEnabled ?? false)
+            }
         case .background, .inactive:
+            if let previewModel { previewModel.background() }
+            if let renderer { renderer.setRenderingEnabled(false) }
             await model.background()
         @unknown default:
+            if let previewModel { previewModel.background() }
+            if let renderer { renderer.setRenderingEnabled(false) }
             await model.background()
         }
     }
@@ -59,14 +86,21 @@ private struct CameraRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var camera: CameraController?
     @State private var model: CameraViewModel?
+    @State private var previewModel: CameraPreviewModel?
+    @State private var renderer: MetalPreviewRenderer?
     @State private var startupError: String?
     @State private var phases = CameraPhaseController()
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if let model, let camera {
-                CameraScreen(model: model, session: camera.session)
+            if let model, let camera, let previewModel, let renderer {
+                CameraScreen(
+                    model: model,
+                    session: camera.session,
+                    previewModel: previewModel,
+                    renderer: renderer
+                )
             } else {
                 startupContent
             }
@@ -107,13 +141,46 @@ private struct CameraRootView: View {
         do {
             let engine = try await Task.detached { try EngineClient(bundle: .main) }.value
             let camera = CameraController()
+            let renderer = try MetalPreviewRenderer(device: engine.metalDevice)
+            let previewModel = CameraPreviewModel(
+                preparer: BundlePreviewAssetPreparer(device: engine.metalDevice),
+                qualityHandler: { [weak renderer] quality in
+                    guard let renderer else { return }
+                    renderer.update(quality: quality)
+                },
+                memoryWarningHandler: { [weak renderer] in
+                    guard let renderer else { return }
+                    renderer.flushTextureCache()
+                }
+            )
+            renderer.rejectionHandler = { [weak previewModel, weak renderer] reason in
+                Task { @MainActor in
+                    guard let previewModel, let renderer else { return }
+                    previewModel.rejectInput(reason: reason)
+                    renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
+                }
+            }
+            renderer.validFrameHandler = { [weak previewModel, weak renderer] in
+                Task { @MainActor in
+                    guard let previewModel, let renderer else { return }
+                    previewModel.recoverInput()
+                    renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
+                }
+            }
+            camera.previewSink = renderer
+            renderer.update(quality: previewModel.quality)
+            renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
+
             let photos = SystemPhotoLibrary()
             let processor = CaptureProcessor(renderer: engine, photos: photos)
             let coordinator = RenderCoordinator(store: JobStore(), processor: processor, memory: CaptureMemoryPolicy())
             let model = CameraViewModel(settings: SettingsStore(defaults: .standard), camera: camera, coordinator: coordinator)
             self.camera = camera
             self.model = model
-            await phases.attach(model)
+            self.previewModel = previewModel
+            self.renderer = renderer
+            previewModel.select(Daylight250D.id)
+            await phases.attach(model, previewModel: previewModel, renderer: renderer)
         } catch {
             startupError = "胶片引擎启动失败，无法拍摄：\(error)"
         }

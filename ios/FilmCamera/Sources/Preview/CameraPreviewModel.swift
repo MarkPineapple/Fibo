@@ -1,0 +1,223 @@
+import Foundation
+import Metal
+import Observation
+import UIKit
+
+protocol PreviewAssetPreparing: Sendable {
+    func load(recipeID: String, bundle: Bundle) async throws -> PreviewAsset
+}
+
+struct BundlePreviewAssetPreparer: PreviewAssetPreparing {
+    let device: MTLDevice
+
+    init(device: MTLDevice) {
+        self.device = device
+    }
+
+    func load(recipeID: String, bundle: Bundle) async throws -> PreviewAsset {
+        try await Task.detached(priority: .userInitiated) { [device] in
+            try PreviewAsset.load(recipeID: recipeID, bundle: bundle, device: device)
+        }.value
+    }
+}
+
+enum CameraPreviewStatus: Equatable {
+    case idle
+    case preparing(recipeID: String, showingRecipeID: String?)
+    case ready(recipeID: String)
+    case nativeFallback(reason: String)
+    case prepareFailed(recipeID: String, showingRecipeID: String, reason: String)
+}
+
+@MainActor
+@Observable
+final class CameraPreviewModel {
+    private(set) var activeAsset: PreviewAsset?
+    private(set) var requestedRecipeID: String
+    private(set) var quality: PreviewQuality
+    private(set) var isForeground = true
+
+    var status: CameraPreviewStatus {
+        if let inputRejection { return .nativeFallback(reason: inputRejection) }
+        return contentStatus
+    }
+
+    var showsNativePreview: Bool {
+        activeAsset == nil || inputRejection != nil
+    }
+
+    var metalRendererEnabled: Bool {
+        isForeground && !showsNativePreview
+    }
+
+    var previewMessage: String {
+        if let inputRejection { return "原生取景：\(inputRejection)" }
+        switch contentStatus {
+        case .idle:
+            return "原生取景：尚未准备预览资源"
+        case .preparing(let recipeID, let showingRecipeID):
+            if showingRecipeID != nil {
+                return "正在准备新预览，当前仍显示上一配方；胶片近似预览，成片以完整精算为准"
+            }
+            return "原生取景：正在准备预览资源 \(recipeID)"
+        case .ready:
+            return "胶片近似预览，成片以完整精算为准"
+        case .prepareFailed(_, _, let reason):
+            return "新预览准备失败，当前仍显示上一配方：\(reason)；胶片近似预览，成片以完整精算为准"
+        case .nativeFallback(let reason):
+            return "原生取景：\(reason)"
+        }
+    }
+
+    private var contentStatus: CameraPreviewStatus = .idle
+    private var inputRejection: String?
+    private var generation: UInt64 = 0
+    private var needsForegroundReload = false
+    private var memoryWarning = false
+
+    @ObservationIgnored private let preparer: any PreviewAssetPreparing
+    @ObservationIgnored private let bundle: Bundle
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private let thermalState: @Sendable () -> ProcessInfo.ThermalState
+    @ObservationIgnored private let qualityHandler: (@Sendable (PreviewQuality) -> Void)?
+    @ObservationIgnored private let memoryWarningHandler: (@Sendable () -> Void)?
+    @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
+
+    init(
+        requestedRecipeID: String = Daylight250D.id,
+        preparer: any PreviewAssetPreparing,
+        bundle: Bundle = .main,
+        notificationCenter: NotificationCenter = .default,
+        thermalState: @escaping @Sendable () -> ProcessInfo.ThermalState = {
+            ProcessInfo.processInfo.thermalState
+        },
+        qualityHandler: (@Sendable (PreviewQuality) -> Void)? = nil,
+        memoryWarningHandler: (@Sendable () -> Void)? = nil
+    ) {
+        self.requestedRecipeID = requestedRecipeID
+        self.preparer = preparer
+        self.bundle = bundle
+        self.notificationCenter = notificationCenter
+        self.thermalState = thermalState
+        self.qualityHandler = qualityHandler
+        self.memoryWarningHandler = memoryWarningHandler
+        quality = PreviewQualityPolicy.resolve(
+            thermalState: thermalState(),
+            memoryWarning: false
+        )
+
+        let thermalToken = notificationCenter.addObserver(
+            forName: ProcessInfo.processInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.applyThermalState()
+            }
+        }
+        let memoryToken = notificationCenter.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.applyMemoryWarning()
+            }
+        }
+        notificationTokens = [thermalToken, memoryToken]
+    }
+
+    deinit {
+        for token in notificationTokens {
+            notificationCenter.removeObserver(token)
+        }
+    }
+
+    @discardableResult
+    func select(_ recipeID: String) -> Task<Void, Never> {
+        requestedRecipeID = recipeID
+        generation &+= 1
+        let expected = generation
+        needsForegroundReload = !isForeground
+        contentStatus = .preparing(
+            recipeID: recipeID,
+            showingRecipeID: activeAsset?.recipeID
+        )
+
+        return Task { [weak self, preparer, bundle] in
+            do {
+                let asset = try await preparer.load(recipeID: recipeID, bundle: bundle)
+                guard !Task.isCancelled,
+                      let self,
+                      self.generation == expected,
+                      self.requestedRecipeID == recipeID,
+                      self.isForeground else { return }
+                self.activeAsset = asset
+                self.contentStatus = .ready(recipeID: recipeID)
+            } catch {
+                guard !Task.isCancelled,
+                      let self,
+                      self.generation == expected,
+                      self.requestedRecipeID == recipeID,
+                      self.isForeground else { return }
+                let reason = String(describing: error)
+                if let activeAsset = self.activeAsset {
+                    self.contentStatus = .prepareFailed(
+                        recipeID: recipeID,
+                        showingRecipeID: activeAsset.recipeID,
+                        reason: reason
+                    )
+                } else {
+                    self.contentStatus = .nativeFallback(reason: reason)
+                }
+            }
+        }
+    }
+
+    func background() {
+        guard isForeground else { return }
+        isForeground = false
+        needsForegroundReload = true
+        generation &+= 1
+    }
+
+    @discardableResult
+    func foreground() -> Task<Void, Never>? {
+        guard !isForeground else { return nil }
+        isForeground = true
+        guard needsForegroundReload else { return nil }
+        return select(requestedRecipeID)
+    }
+
+    func rejectInput(reason: String) {
+        guard inputRejection != reason else { return }
+        inputRejection = reason
+    }
+
+    func recoverInput() {
+        guard inputRejection != nil else { return }
+        inputRejection = nil
+    }
+
+    private func applyThermalState() {
+        // A memory warning is a one-shot override; the next thermal update recomputes policy.
+        memoryWarning = false
+        updateQuality()
+    }
+
+    private func applyMemoryWarning() {
+        memoryWarning = true
+        updateQuality()
+        memoryWarningHandler?()
+    }
+
+    private func updateQuality() {
+        let resolved = PreviewQualityPolicy.resolve(
+            thermalState: thermalState(),
+            memoryWarning: memoryWarning
+        )
+        guard quality != resolved else { return }
+        quality = resolved
+        qualityHandler?(resolved)
+    }
+}

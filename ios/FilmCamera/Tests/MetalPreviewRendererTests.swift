@@ -522,6 +522,68 @@ final class MetalPreviewRendererTests: XCTestCase {
         withExtendedLifetime(blocker) {}
     }
 
+    func testRenderingDisabledDropsFramesWithoutConsumingThem() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0.2, 0.4, 0.6) }
+        renderer.activate(asset)
+        renderer.consume(frame)
+        XCTAssertTrue(renderer.hasLatestFrameForTesting())
+
+        renderer.setRenderingEnabled(false)
+        XCTAssertFalse(renderer.hasLatestFrameForTesting())
+        let disabledGeneration = renderer.currentGenerationForTesting()
+        renderer.consume(frame)
+        XCTAssertFalse(renderer.hasLatestFrameForTesting())
+        XCTAssertEqual(renderer.currentGenerationForTesting(), disabledGeneration)
+
+        renderer.setRenderingEnabled(true)
+        renderer.consume(frame)
+        XCTAssertTrue(renderer.hasLatestFrameForTesting())
+    }
+
+    @MainActor
+    func testValidFrameRecoveryIsMainActorDeduplicatedAndStaleRecoveryIsCancelled() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0.2, 0.4, 0.6) }
+        renderer.activate(asset)
+        renderer.consume(frame)
+        var recoveryCount = 0
+        let recovered = expectation(description: "one main-thread valid-frame recovery")
+        let unexpected = expectation(description: "stale or duplicate valid-frame recovery")
+        unexpected.isInverted = true
+        renderer.validFrameHandler = {
+            XCTAssertTrue(Thread.isMainThread)
+            recoveryCount += 1
+            if recoveryCount == 1 {
+                recovered.fulfill()
+            } else {
+                unexpected.fulfill()
+            }
+        }
+
+        let firstFailure = renderer.currentGenerationForTesting()
+        renderer.simulateCommandFailureForTesting(reason: "first rejection", generation: firstFailure)
+        renderer.consume(frame)
+        renderer.consume(frame)
+        let drained = expectation(description: "first recovery main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [recovered, drained], timeout: 1)
+        XCTAssertEqual(recoveryCount, 1)
+
+        let secondFailure = renderer.currentGenerationForTesting()
+        renderer.simulateCommandFailureForTesting(reason: "second rejection", generation: secondFailure)
+        renderer.consume(frame)
+        renderer.rejectPreviewFrame(reason: "newer rejection cancels recovery")
+        let staleDrained = expectation(description: "stale recovery main queue drained")
+        DispatchQueue.main.async { staleDrained.fulfill() }
+        wait(for: [unexpected, staleDrained], timeout: 0.2)
+        XCTAssertEqual(recoveryCount, 1)
+    }
+
     @MainActor
     func testQualityUpdatesOnlyMetalDrawableScale() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())

@@ -66,11 +66,19 @@ final class MetalCameraPreviewView: MTKView {
 
 struct MetalCameraPreview: UIViewRepresentable {
     let renderer: MetalPreviewRenderer
+    let asset: PreviewAsset
+    let uniforms: PreviewUniforms
+    let quality: PreviewQuality
+    let renderingEnabled: Bool
     let orientationSource: CameraPreviewOrientationSource
 
     func makeUIView(context: Context) -> MetalCameraPreviewView {
         let view = MetalCameraPreviewView(frame: .zero, device: nil)
         renderer.attach(to: view)
+        renderer.activate(asset)
+        renderer.update(uniforms: uniforms)
+        renderer.update(quality: quality)
+        renderer.setRenderingEnabled(renderingEnabled)
         orientationSource.attach(to: view)
         view.syncInterfaceOrientation()
         return view
@@ -78,6 +86,10 @@ struct MetalCameraPreview: UIViewRepresentable {
 
     func updateUIView(_ uiView: MetalCameraPreviewView, context: Context) {
         renderer.attach(to: uiView)
+        renderer.activate(asset)
+        renderer.update(uniforms: uniforms)
+        renderer.update(quality: quality)
+        renderer.setRenderingEnabled(renderingEnabled)
         orientationSource.attach(to: uiView)
         uiView.syncInterfaceOrientation()
     }
