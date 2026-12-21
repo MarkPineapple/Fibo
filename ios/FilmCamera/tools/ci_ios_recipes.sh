@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$ROOT"
+. "$ROOT/ios/FilmCamera/tools/ci_ios_recipe_steps.sh"
 : "${CI_ARTIFACT_ROOT:?CI_ARTIFACT_ROOT must be set to an artifact directory}"
 
 RECIPE_DIR="$ROOT/ios/FilmCamera/Resources/Recipes"
@@ -41,27 +42,7 @@ python3 ios/FilmCamera/tools/recipe_materials.py check-lock \
 cp "$ROOT/engine/resources/spektralab.metallib" "$MAC_RESOURCES/"
 [[ -f "$MAC_LIBRARY" ]]
 
-for id in original.daylight_250d original.portrait_400 original.tungsten_500t; do
-  python3 ios/FilmCamera/tools/bake_preview_lut.py \
-    --library "$MAC_LIBRARY" \
-    --resources "$MAC_RESOURCES" \
-    --recipe "$RECIPE_DIR/$id.json" \
-    --output "$GENERATED_PREVIEW" --write
-  python3 ios/FilmCamera/tools/bake_preview_lut.py \
-    --recipe "$RECIPE_DIR/$id.json" \
-    --output "$GENERATED_PREVIEW" --check
-
-  python3 ios/FilmCamera/tools/bake_preview_lut.py \
-    --library "$MAC_LIBRARY" \
-    --resources "$MAC_RESOURCES" \
-    --recipe "$RECIPE_DIR/$id.json" \
-    --output "$REBAKE_PREVIEW" --write
-  python3 ios/FilmCamera/tools/bake_preview_lut.py \
-    --recipe "$RECIPE_DIR/$id.json" \
-    --output "$REBAKE_PREVIEW" --check
-  cmp "$GENERATED_PREVIEW/$id.rgba32f" "$REBAKE_PREVIEW/$id.rgba32f"
-  cmp "$GENERATED_PREVIEW/$id.json" "$REBAKE_PREVIEW/$id.json"
-done
+ci_bake_all_recipes
 
 python3 ios/FilmCamera/tools/validate_recipes.py check \
   --catalog "$CATALOG" --resources "$MAC_RESOURCES" --preview "$GENERATED_PREVIEW"
@@ -74,19 +55,8 @@ for id in original.daylight_250d original.portrait_400 original.tungsten_500t; d
     --library "$MAC_LIBRARY" --resources "$MAC_RESOURCES" \
     --recipe "$RECIPE_DIR/$id.json" --preview "$GENERATED_PREVIEW" \
     --output "$VALIDATION/Colour/$id/LUT-only" --lut-only
-  if python3 ios/FilmCamera/tools/preview_color_report.py \
-      --library "$MAC_LIBRARY" --resources "$MAC_RESOURCES" \
-      --recipe "$RECIPE_DIR/$id.json" --preview "$GENERATED_PREVIEW" \
-      --output "$VALIDATION/Colour/$id/End-to-end" --end-to-end; then
-    report_status=0
-  else
-    report_status=$?
-  fi
-  case "$report_status" in
-    0|3) ;;
-    *) exit "$report_status" ;;
-  esac
 done
+ci_end_to_end_all_recipes
 
 engine/build/gpu_smoke engine/resources/spektralab.metallib
 bash engine/tests/check_math_guard.sh
