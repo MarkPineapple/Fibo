@@ -363,8 +363,9 @@ def check(catalog_path: str | Path, resources: str | Path,
     catalog_path = Path(catalog_path)
     resources = Path(resources)
     loaded = load_catalog_recipes(catalog_path)
-    materials.check_lock(
-        catalog_path, catalog_path.parent / "materials.lock.json", [resources])
+    material_lock_path = catalog_path.parent / "materials.lock.json"
+    materials.check_lock(catalog_path, material_lock_path, [resources])
+    material_lock_sha256 = hashlib.sha256(material_lock_path.read_bytes()).hexdigest()
     stocks = sorted({
         stock
         for _, recipe in loaded
@@ -382,6 +383,7 @@ def check(catalog_path: str | Path, resources: str | Path,
             raise ValueError(f"preview {recipe['id']} must be a 33-cubed, 431244-byte LUT")
         checked.append({
             "recipe_path": recipe_path, "recipe": recipe, "manifest": manifest,
+            "material_lock_sha256": material_lock_sha256,
         })
     return checked
 
@@ -408,9 +410,15 @@ def _render_summary(rgba: np.ndarray, delta: dict, params: dict,
 
 
 def benchmark_recipe(engine, recipe_path: str | Path, output_dir: str | Path,
-                     preview_manifest: dict | None = None) -> dict:
+                     preview_manifest: dict | None = None,
+                     expected_material_lock_sha256: str | None = None) -> dict:
     """Run full atlas and product renders through one real engine instance."""
     recipe_path = Path(recipe_path)
+    material_lock_path = recipe_path.parent / "materials.lock.json"
+    material_lock_sha256 = hashlib.sha256(material_lock_path.read_bytes()).hexdigest()
+    if (expected_material_lock_sha256 is not None
+            and material_lock_sha256 != expected_material_lock_sha256):
+        raise ValueError("material lock SHA-256 mismatch after static validation")
     recipe = load_recipe(recipe_path)
     validate_recipe(recipe, recipe["id"])
     atlas = bake.make_atlas(recipe["preview"]["lut_size"])
@@ -433,6 +441,7 @@ def benchmark_recipe(engine, recipe_path: str | Path, output_dir: str | Path,
         "recipe_id": recipe["id"],
         "recipe_revision": recipe["revision"],
         "recipe_sha256": hashlib.sha256(recipe_path.read_bytes()).hexdigest(),
+        "material_lock_sha256": material_lock_sha256,
         "engine_build_info": engine.build_info,
         "atlas": _render_summary(
             atlas_rgba, atlas_delta, atlas_params, atlas_seconds),
@@ -469,6 +478,7 @@ def benchmark(catalog_path: str | Path, resources: str | Path,
                 engine, item["recipe_path"],
                 Path(output) / recipe["id"],
                 preview_manifest=item["manifest"],
+                expected_material_lock_sha256=item["material_lock_sha256"],
             ))
     return reports
 

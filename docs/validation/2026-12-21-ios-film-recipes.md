@@ -4,8 +4,8 @@
 
 ## 1. 本轮结论与边界
 
-- 指定的 6 组 Python／source contract 回归共 107 项，全部通过。
-- 三款配方的报告生成结果现绑定 `recipe_id`、`recipe_revision`、recipe SHA-256 和 `materials.lock.json` SHA-256；该行为由临时目录中的合成测试资产验证，未生成正式报告。
+- 审查修复后，指定的 6 组 Python／source contract 回归共 109 项，全部通过。
+- 三款配方的 preview 与 per-recipe benchmark 报告现绑定 `recipe_id`、`recipe_revision`、recipe SHA-256 和 `materials.lock.json` SHA-256；该行为由临时目录中的合成测试资产验证，未生成正式报告。
 - end-to-end fixture 已覆盖指定 10 类合成场景带。它们只用于数值诊断，不是实拍样片，也不证明肤色、红衣、夜景或混合光的审美达标。
 - `ios/FilmCamera/Resources/Preview` 在本轮开始时不存在，本轮也未创建。正式 33³ Preview LUT、对应 manifest 和 LUT SHA-256 均缺失；没有用 identity LUT 或其他合成字节填充正式资产。
 - Apple benchmark、真实 ΔE00、真实 engine／GPU／parity、XCTest、设备样片和目视评审均未执行。本轮没有产生任何实测 ΔE00 median、P95 或 max，也没有设备性能结论。
@@ -41,12 +41,15 @@
 
 ### 4.1 测试先行记录
 
-| 阶段 | 实际命令或探针 | 实际结果 |
+| 阶段 | 实际命令 | 实际结果 |
 | --- | --- | --- |
-| 修改前基线 | `python -m unittest -v test_preview_color_report.py test_validate_recipes.py` | 33 项通过。 |
-| 新测试 RED | 同上，在只增加／修改测试后、生产实现前运行 | 36 项中 5 个失败点：缺少 3 类场景带导致 2 项失败，三款报告缺少身份字段导致 3 个 subTest 失败。 |
-| 三个 Minor 的变异探针 | `python -c` 仅在进程内禁用 resolved-params 比较、Profile identity 比较和非白名单 null 拒绝，再运行对应 3 个测试 | 按预期出现 11 个失败点：film_hash 1 个、resolved params 7 个、Vision3／2383 null 3 个；磁盘生产文件未被该探针修改。 |
-| 实现后 GREEN | `python -m unittest -v test_preview_color_report.py test_validate_recipes.py` | 36 项通过，耗时 17.862 秒。 |
+| 首轮修改前基线 | `python -m unittest -v test_preview_color_report.py test_validate_recipes.py` | 33 项通过。 |
+| 首轮新测试 RED | 同上，在只增加／修改测试后、生产实现前运行 | 36 项中 5 个失败点：缺少 3 类场景带导致 2 项失败，三款报告缺少身份字段导致 3 个 subTest 失败。 |
+| 首轮实现后 GREEN | `python -m unittest -v test_preview_color_report.py test_validate_recipes.py` | 36 项通过，耗时 17.862 秒。 |
+| 审查修复 RED | 同上，在两个 Important 只增加测试后运行 | 38 项中 14 个失败点：7 个 product-full mismatch 错误返回 3，product resolved 字段缺失 1 个，benchmark 锁字段缺失 4 个，锁缺失／篡改错误返回 0 共 2 个。 |
+| 审查修复 GREEN | `python -m unittest -v test_preview_color_report.py test_validate_recipes.py` | 38 项通过，耗时 16.849 秒。 |
+
+此前的进程内变异操作只是开发期非门槛探针，本文件不以其输出作为验证证据。可复核证据均为这里列出的可重复 `unittest` 命令。
 
 film_hash 负例从原始 index 重新构造，恢复原始 LUT 字节，在断言前将修改后的 index 写回，并确认保存的 `side` 仍为 65；断言限定为 `film_hash Profile identity mismatch`，不会被 side 或 LUT FNV 错误替代。
 
@@ -60,7 +63,7 @@ resolved params 分别对 `film_stock`、`print_stock`、输入／输出 colour 
 python -m unittest -v source_contract.py test_bake_preview_lut.py test_preview_color_report.py test_validate_recipes.py test_recipe_catalog.py test_recipe_materials.py
 ```
 
-实际结果：首次为 `Ran 107 tests in 27.794s`，文档更新后复跑为 `Ran 107 tests in 27.784s`，两次均为 `OK`。`git diff --check` 亦实际运行并以退出码 0 通过；Git 仅提示工作区 LF 将按其配置转换为 CRLF。该命令覆盖：
+实际结果：首轮两次分别为 `Ran 107 tests in 27.794s` 和 `Ran 107 tests in 27.784s`，均为 `OK`；审查修复后为 `Ran 109 tests in 30.705s`，提交前 fresh 复跑为 `Ran 109 tests in 49.197s`，均为 `OK`。首轮及本轮 `git diff --check` 均以退出码 0 通过；Git 仅提示工作区 LF 将按其配置转换为 CRLF。该命令覆盖：
 
 - `source_contract.py`
 - `test_bake_preview_lut.py`
@@ -80,7 +83,7 @@ python -m unittest -v source_contract.py test_bake_preview_lut.py test_preview_c
 - LUT-only 对每款 recipe 的 ColorChecker 和 neutral-gray 分别执行 median ≤ 2.0、P95 ≤ 5.0，dense grid 不稀释这两个预算。
 - LUT-only 的代码契约仍为通过返回 0、超预算返回 2。
 - end-to-end 在真实 OutputTransformer 和最终 Display P3 比较未完成时仍为 3／partial；其他非预期失败不能被当作 partial 通过。
-- product-full 原始 ProPhoto 输出只应检查 finite、opaque 和 resolved metadata，不与 Display P3 LUT 样本混算 ΔE00。
+- product-full 原始 ProPhoto 输出只检查 finite、opaque 和 resolved metadata，不与 Display P3 LUT 样本混算 ΔE00；实现已复用严格 `bake.render_full`，报告读取 session resolved params。7 个字段的 product-full mismatch 负例均返回 1 且不写 `report.json`，不再误作 3／partial。
 
 本轮没有运行正式 LUT-only 或 end-to-end CLI，因此下表不填实测数值或实际退出码：
 
@@ -105,7 +108,7 @@ python -m unittest -v source_contract.py test_bake_preview_lut.py test_preview_c
 9. `point_lights_night`
 10. `grain_halation_100pct`
 
-本轮仅验证场景名称、顺序、形状、分类、有限值、取值范围和 crop 文件结构。没有将这些合成带导出或宣称为审美样片。
+本轮仅验证场景名称、顺序、形状、分类、有限值、取值范围和 crop 文件结构。测试会在临时目录写入 NPZ crop，但未将这些合成带导出为审美样片，也未写入正式资源。
 
 ## 7. 缺失资产与 Apple 外部门槛
 

@@ -38,6 +38,7 @@ STOCKS = [
 ]
 PREVIEW_LENGTH = 431244
 MINILAB_LENGTH = 3295528
+MATERIAL_LOCK_SHA256 = "f8fe154ca43a34c8c388632bb0a02c1c89d08cb02e85b3b4c3bb964a958587f4"
 
 
 def synthetic_preview_bytes(recipe_index: int) -> bytes:
@@ -390,6 +391,7 @@ class RecipeValidationTests(unittest.TestCase):
             self.assertTrue(destination.is_file())
             loaded = json.loads(destination.read_text(encoding="utf-8"))
             self.assertEqual(report, loaded)
+            self.assertEqual(MATERIAL_LOCK_SHA256, loaded.get("material_lock_sha256"))
             self.assertEqual(recipe["preview"]["seed"], loaded["product_full"]["seed"])
             self.assertEqual(1, loaded["atlas"]["seed"])
             self.assertEqual("full", loaded["atlas"]["tier"])
@@ -428,6 +430,36 @@ class RecipeValidationTests(unittest.TestCase):
                     validator.benchmark_recipe(
                         engine, RECIPE_DIR / "original.daylight_250d.json", Path(temporary))
 
+    def test_benchmark_rejects_material_lock_removed_or_tampered_after_static_check(self):
+        for mutation in ("missing", "tampered"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                recipes = root / "Recipes"
+                shutil.copytree(RECIPE_DIR, recipes)
+                preview = self.make_preview(root)
+                output = root / "benchmark-output"
+
+                def engine_factory(**kwargs):
+                    lock_path = recipes / "materials.lock.json"
+                    if mutation == "missing":
+                        lock_path.unlink()
+                    else:
+                        lock_path.write_bytes(b"{}\n")
+                    return FakeEngine()
+
+                fake_module = SimpleNamespace(Engine=engine_factory)
+                stderr = io.StringIO()
+                with mock.patch.dict(sys.modules, {"spk_ctypes": fake_module}), \
+                        mock.patch("sys.stderr", new=stderr):
+                    result = validator.main([
+                        "benchmark", "--catalog", str(recipes / "catalog.json"),
+                        "--resources", str(self.resources), "--preview", str(preview),
+                        "--library", "synthetic.dylib", "--output", str(output),
+                    ])
+                self.assertEqual(1, result)
+                self.assertIn("material", stderr.getvalue())
+                self.assertEqual([], list(output.rglob("report.json")))
+
     def test_benchmark_command_loads_library_and_writes_three_reports(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -452,9 +484,12 @@ class RecipeValidationTests(unittest.TestCase):
             self.assertEqual(0, result)
             self.assertEqual(1, len(engines))
             for recipe_id in RECIPE_IDS:
-                report = output / recipe_id / "report.json"
-                self.assertTrue(report.is_file(), report)
-                self.assertIn('"tier": "full"', report.read_text(encoding="utf-8"))
+                with self.subTest(recipe_id=recipe_id):
+                    report = output / recipe_id / "report.json"
+                    self.assertTrue(report.is_file(), report)
+                    persisted = json.loads(report.read_text(encoding="utf-8"))
+                    self.assertEqual(MATERIAL_LOCK_SHA256, persisted.get("material_lock_sha256"))
+                    self.assertEqual("full", persisted["product_full"]["tier"])
 
 
 if __name__ == "__main__":

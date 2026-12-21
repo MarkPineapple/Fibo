@@ -394,18 +394,17 @@ def make_lut_probe_atlas() -> np.ndarray:
     return bake.make_atlas(17)
 
 
-def render_full(engine, frame: np.ndarray, delta: dict) -> np.ndarray:
-    frame = np.ascontiguousarray(frame, dtype=np.float32)
-    with engine.open(frame, delta) as session:
-        rgba, _ = session.render("full")
-    expected = (*frame.shape[:2], 4)
-    if rgba.shape != expected:
-        raise ValueError(f"full render shape mismatch: expected {expected}, got {rgba.shape}")
-    if not np.all(rgba[..., 3] == 65535):
-        raise ValueError("full render contains a non-opaque pixel")
+def render_full_resolved(engine, frame: np.ndarray, delta: dict) -> tuple[np.ndarray, dict]:
+    """Render full tier and retain the engine's strictly checked resolved params."""
+    rgba, params = bake.render_full(engine, frame, delta)
     rgb = rgba[..., :3].astype(np.float64) / 65535.0
     if not np.isfinite(rgb).all():
         raise ValueError("full render contains NaN or Inf")
+    return rgb, params
+
+
+def render_full(engine, frame: np.ndarray, delta: dict) -> np.ndarray:
+    rgb, _ = render_full_resolved(engine, frame, delta)
     return rgb
 
 
@@ -546,7 +545,7 @@ def run_end_to_end(engine, recipe: dict, table: np.ndarray, output_dir=None) -> 
         inputs=fixture,
     )
     product_wire = dict(recipe["wire"])
-    product = render_full(
+    product, product_params = render_full_resolved(
         engine,
         p3_encoded_to_prophoto_linear(fixture),
         product_wire,
@@ -569,11 +568,14 @@ def run_end_to_end(engine, recipe: dict, table: np.ndarray, output_dir=None) -> 
             "stage": "pre-output-transform",
             "sample_count": count,
             "tier": "full",
-            "input_color_space": product_wire["input_color_space"],
-            "input_cctf_decoding": product_wire["input_cctf_decoding"],
-            "output_color_space": product_wire["output_color_space"],
-            "output_cctf_encoding": product_wire["output_cctf_encoding"],
-            "auto_exposure_method": product_wire["auto_exposure_method"],
+            "film_stock": product_params["film_stock"],
+            "print_stock": product_params["print_stock"],
+            "grain_seed": product_params["grain_seed"],
+            "input_color_space": product_params["input_color_space"],
+            "input_cctf_decoding": product_params["input_cctf_decoding"],
+            "output_color_space": product_params["output_color_space"],
+            "output_cctf_encoding": product_params["output_cctf_encoding"],
+            "auto_exposure_method": product_params["auto_exposure_method"],
             "output_transform": {
                 "name": "withoutLightness",
                 "target": "Display P3",

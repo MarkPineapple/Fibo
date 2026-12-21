@@ -80,9 +80,12 @@ def synthetic_rgba(frame: np.ndarray) -> np.ndarray:
 
 
 class FakeSession:
-    def __init__(self, engine, frame):
+    def __init__(self, engine, frame, delta):
         self.engine = engine
         self.frame = frame
+        self.reply = {"params": copy.deepcopy(delta)}
+        if engine.bad_product_param is not None and delta.get("lut_mode") is not True:
+            self.reply["params"][engine.bad_product_param] = "resolved-mismatch"
 
     def __enter__(self):
         return self
@@ -98,7 +101,8 @@ class FakeSession:
 class FakeEngine:
     build_info = "unit-test-only-not-a-report"
 
-    def __init__(self):
+    def __init__(self, *, bad_product_param=None):
+        self.bad_product_param = bad_product_param
         self.opened = []
         self.tiers = []
 
@@ -110,7 +114,7 @@ class FakeEngine:
 
     def open(self, frame, delta):
         self.opened.append((frame.copy(), copy.deepcopy(delta)))
-        return FakeSession(self, frame)
+        return FakeSession(self, frame, delta)
 
 
 class PreviewColourTests(unittest.TestCase):
@@ -346,6 +350,10 @@ class PreviewColourTests(unittest.TestCase):
         self.assertEqual("partial", result.get("status"))
         product = result["product_full"]
         self.assertEqual("partial", product.get("status"))
+        self.assertEqual("kodak_vision3_250d", product.get("film_stock"))
+        self.assertEqual("kodak_2383", product.get("print_stock"))
+        self.assertEqual(recipe["wire"]["grain_seed"], product.get("grain_seed"))
+        self.assertEqual("balanced", product.get("auto_exposure_method"))
         self.assertIs(False, product.get("input_cctf_decoding"))
         self.assertIs(True, product.get("output_cctf_encoding"))
         self.assertEqual("pre-output-transform", product.get("stage"))
@@ -366,6 +374,39 @@ class PreviewColourTests(unittest.TestCase):
                 "input_display_p3_encoded", "direct_display_p3_encoded",
                 "lut_display_p3_encoded", "product_prophoto_encoded_pre_output_transform",
             }, set(crop.files))
+
+    def test_cli_product_full_resolved_mismatch_is_error_not_partial(self):
+        parameters = (
+            "film_stock", "print_stock", "input_color_space", "output_color_space",
+            "input_cctf_decoding", "output_cctf_encoding", "grain_seed",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            preview = root / "synthetic-preview-test-only"
+            bake.write_assets(
+                preview, RECIPE, identity_lut(33).tobytes(), "unit-test-only-not-a-report",
+            )
+            recipe = bake.load_recipe(RECIPE)
+            for parameter in parameters:
+                with self.subTest(parameter=parameter):
+                    output = root / f"output-{parameter}"
+                    stderr = io.StringIO()
+                    fake_module = SimpleNamespace(
+                        Engine=lambda **kwargs: FakeEngine(bad_product_param=parameter),
+                    )
+                    with mock.patch.dict(sys.modules, {"spk_ctypes": fake_module}), \
+                            mock.patch("sys.stderr", new=stderr):
+                        status = colour.main([
+                            "--library", "unit-test", "--resources", "unit-test",
+                            "--recipe", str(RECIPE), "--preview", str(preview),
+                            "--output", str(output), "--end-to-end",
+                        ])
+                    self.assertEqual(1, status)
+                    self.assertIn(parameter, stderr.getvalue())
+                    self.assertFalse((output / "report.json").exists())
+            self.assertEqual("partial", colour.run_end_to_end(
+                FakeEngine(), recipe, identity_lut(33),
+            )["status"])
 
     def test_generate_report_binds_each_recipe_revision_and_material_lock(self):
         recipe_ids = [
