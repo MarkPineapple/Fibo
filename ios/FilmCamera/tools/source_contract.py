@@ -589,6 +589,26 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotIn("previewSeed", recipe + engine + camera)
         self.assertNotIn("drawableScale", recipe + engine + camera)
 
+    def test_task6_review_quality_change_keeps_shutter_capture_seed_contract(self):
+        tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+        name = "testPreviewQualityChangeKeepsShutterSeedsRandomPositiveAndCaptureIsolated"
+        self.assertIn(f"func {name}()", tests)
+        body = tests[tests.index(f"func {name}()"):]
+        for token in [
+            "CameraDrivingSpy()", "PreviewQualityPolicy.resolve(", "PreviewUniforms.make(",
+            "Daylight250D.wire(settings: settingsBefore, grainSeed: firstSeed)",
+            "XCTAssertEqual(wireBeforeQuality, wireAfterQuality)",
+            "XCTAssertEqual(camera.capturedSettings, [settingsBefore, settingsBefore])",
+            "XCTAssertEqual(settings.settings, settingsBefore)",
+            "XCTAssertGreaterThan(seed, 0)", "XCTAssertLessThanOrEqual(seed, Int(Int32.max))",
+            "XCTAssertEqual(Set(ids).count, 2)", "XCTAssertEqual(processor.preparedIDs, ids)",
+            "XCTAssertEqual(processor.seeds, seeds)",
+        ]:
+            self.assertIn(token, body)
+        self.assertEqual(body.count("try await model.shutter(orientation: .portrait)"), 2)
+        self.assertEqual(body.count("await coordinator.drainForTesting()"), 2)
+        self.assertNotIn("XCTAssertNotEqual(seeds[0]", body)
+
 
 if __name__ == "__main__":
     unittest.main()

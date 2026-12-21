@@ -293,4 +293,61 @@ final class CameraViewModelTests: XCTestCase {
         XCTAssertEqual(processor.savedAssetIDs.count, 1)
         XCTAssertTrue(coordinator.jobs.isEmpty)
     }
+
+    func testPreviewQualityChangeKeepsShutterSeedsRandomPositiveAndCaptureIsolated() async throws {
+        let suite = "FilmCameraTests.Settings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = temporaryJobRoot()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let settings = SettingsStore(defaults: defaults)
+        settings.update(exposureCompensationEV: 0.75, grainEnabled: true, halationEnabled: false)
+        let camera = CameraDrivingSpy()
+        let processor = ProcessingSpy()
+        let coordinator = RenderCoordinator(store: JobStore(root: root), processor: processor,
+                                            memory: MemoryPolicySpy(allowed: true))
+        let model = CameraViewModel(settings: settings, camera: camera, coordinator: coordinator)
+        await model.start()
+        let settingsBefore = settings.settings
+
+        let nominal = PreviewQualityPolicy.resolve(thermalState: .nominal, memoryWarning: false)
+        // This fixed preview seed never supplies or constrains either shutter seed.
+        let nominalUniforms = PreviewUniforms.make(settings: settingsBefore, quality: nominal, seed: 250003)
+        XCTAssertEqual(nominalUniforms.flags & 0b11, 0b01)
+        XCTAssertEqual(nominal.drawableScale, 1)
+
+        try await model.shutter(orientation: .portrait)
+        await coordinator.drainForTesting()
+        let firstSeed = try XCTUnwrap(camera.capturedSeeds.first)
+        let wireBeforeQuality = try Daylight250D.wire(settings: settingsBefore, grainSeed: firstSeed)
+
+        let critical = PreviewQualityPolicy.resolve(thermalState: .critical, memoryWarning: false)
+        let criticalUniforms = PreviewUniforms.make(settings: settings.settings, quality: critical, seed: 250003)
+        XCTAssertEqual(criticalUniforms.flags & 0b11, 0)
+        XCTAssertEqual(critical.drawableScale, 0.60)
+        XCTAssertEqual(settings.settings, settingsBefore)
+        let wireAfterQuality = try Daylight250D.wire(settings: settings.settings, grainSeed: firstSeed)
+        XCTAssertEqual(wireBeforeQuality, wireAfterQuality)
+
+        try await model.shutter(orientation: .portrait)
+        await coordinator.drainForTesting()
+
+        let seeds = camera.capturedSeeds
+        XCTAssertEqual(seeds.count, 2)
+        for seed in seeds {
+            XCTAssertGreaterThan(seed, 0)
+            XCTAssertLessThanOrEqual(seed, Int(Int32.max))
+        }
+        // Random collisions are valid; uniqueness is required for source IDs, not seeds.
+        let ids = camera.capturedSourceIDs
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(Set(ids).count, 2)
+        XCTAssertEqual(camera.capturedSettings, [settingsBefore, settingsBefore])
+        XCTAssertEqual(settings.settings, settingsBefore)
+        XCTAssertEqual(processor.preparedIDs, ids)
+        XCTAssertEqual(processor.seeds, seeds)
+        XCTAssertTrue(coordinator.jobs.isEmpty)
+    }
 }
