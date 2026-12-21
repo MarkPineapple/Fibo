@@ -5,9 +5,10 @@ Display P3 encoded values are decoded with the sRGB CCTF before conversion to
 CIELAB (D65) and CIEDE2000. P95 sorts ascending and linearly interpolates at
 zero-based position (n - 1) * 0.95. Empty and non-finite samples are errors.
 
-The fixed median <= 2.0 and P95 <= 5.0 budget applies only to the LUT-only
-interpolation group. End-to-end direct/LUT measurements and raw product-full
-ProPhoto output are separate approximation data, never a combined parity score.
+The fixed median <= 2.0 and P95 <= 5.0 budget applies independently to the
+LUT-only ColorChecker and neutral-gray groups; the dense grid is summarized
+separately. Raw product-full ProPhoto capture is explicitly partial: the CLI
+returns nonzero until the real OutputTransformer and final P3 comparison exist.
 """
 from __future__ import annotations
 
@@ -250,8 +251,7 @@ def percentile_linear(values, probability: float) -> float:
     return float(ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction)
 
 
-def summarize_samples(samples) -> dict:
-    samples = list(samples)
+def _summarize_flat_samples(samples: list[dict]) -> dict:
     if not samples:
         raise ValueError("empty sample set cannot produce a colour report")
     values = _finite_array([sample["delta_e00"] for sample in samples], "delta E samples")
@@ -263,6 +263,20 @@ def summarize_samples(samples) -> dict:
         "max": float(values[worst_index]),
         "worst_sample": samples[worst_index],
     }
+
+
+def summarize_samples(samples) -> dict:
+    samples = list(samples)
+    summary = _summarize_flat_samples(samples)
+    categories = {}
+    for sample in samples:
+        category = str(sample.get("category", "uncategorized"))
+        categories.setdefault(category, []).append(sample)
+    summary["by_category"] = {
+        category: _summarize_flat_samples(category_samples)
+        for category, category_samples in categories.items()
+    }
+    return summary
 
 
 def build_delta_report(reference, candidate, *, names=None, categories=None, inputs=None) -> dict:
@@ -302,15 +316,30 @@ def build_delta_report(reference, candidate, *, names=None, categories=None, inp
 
 
 def evaluate_lut_budget(summary: dict) -> dict:
-    median = float(summary["median"])
-    p95 = float(summary["p95"])
-    if not np.isfinite([median, p95]).all():
-        raise ValueError("LUT budget inputs must be finite")
+    groups = summary.get("by_category")
+    if not isinstance(groups, dict):
+        raise ValueError("LUT budget requires independent category summaries")
+    evaluated = {}
+    for name in ("colorchecker", "neutral_gray"):
+        if name not in groups:
+            raise ValueError(f"LUT budget requires the {name} sample group")
+        group = groups[name]
+        median = float(group["median"])
+        p95 = float(group["p95"])
+        if not np.isfinite([median, p95]).all():
+            raise ValueError(f"LUT budget inputs for {name} must be finite")
+        evaluated[name] = {
+            **group,
+            "median_limit": MEDIAN_BUDGET,
+            "p95_limit": P95_BUDGET,
+            "passed": bool(median <= MEDIAN_BUDGET and p95 <= P95_BUDGET),
+        }
     return {
         "median_limit": MEDIAN_BUDGET,
         "p95_limit": P95_BUDGET,
-        "passed": bool(median <= MEDIAN_BUDGET and p95 <= P95_BUDGET),
-        "scope": "LUT-only interpolation; not end-to-end or product-full parity",
+        "passed": all(group["passed"] for group in evaluated.values()),
+        "scope": "independent ColorChecker and neutral-gray LUT-only budgets; dense grid is reported separately",
+        "groups": evaluated,
     }
 
 
@@ -388,7 +417,7 @@ def run_lut_only(engine, recipe: dict, table: np.ndarray) -> dict:
     for y, x in np.ndindex(atlas.shape[:2]):
         red, green, blue = atlas[y, x]
         names.append(f"grid17/y={y}/x={x}/R={red:.6f},G={green:.6f},B={blue:.6f}")
-        categories.append("neutral_gray" if red == green == blue else "rgb_cmy_saturation_grid")
+        categories.append("neutral_gray" if red == green == blue else "dense_grid")
     inputs = [colors]
 
     chart = colorchecker_display_p3()
@@ -413,7 +442,11 @@ def run_lut_only(engine, recipe: dict, table: np.ndarray) -> dict:
         "candidate": "formal 33-cubed LUT, CPU trilinear, Display P3 encoded",
         "tier": "full",
         "cctf": "sRGB piecewise decode before Display P3 linear to Lab D65",
-        **comparison,
+        "sample_count": comparison["sample_count"],
+        "p95_definition": comparison["p95_definition"],
+        "sample_shape": comparison["sample_shape"],
+        "samples": comparison["samples"],
+        "category_summaries": comparison["by_category"],
         "budget": evaluate_lut_budget(comparison),
     }
 
@@ -468,13 +501,13 @@ def _write_fixture_crops(output_dir: Path, fixture, direct, lut, product) -> lis
     written = []
     for band, name in enumerate(FIXTURE_BANDS):
         rows = slice(band * FIXTURE_BAND_HEIGHT, (band + 1) * FIXTURE_BAND_HEIGHT)
-        path = crops / f"{name}.npz"
+        path = crops / f"{name}_direct_lut_and_raw_product.npz"
         np.savez_compressed(
             path,
-            input_display_p3=fixture[rows],
-            direct_display_p3=direct[rows],
-            lut_display_p3=lut[rows],
-            product_prophoto=product[rows],
+            input_display_p3_encoded=fixture[rows],
+            direct_display_p3_encoded=direct[rows],
+            lut_display_p3_encoded=lut[rows],
+            product_prophoto_encoded_pre_output_transform=product[rows],
         )
         written.append(str(path.relative_to(output_dir)))
     return written
@@ -498,6 +531,11 @@ def run_end_to_end(engine, recipe: dict, table: np.ndarray, output_dir=None) -> 
         product_wire,
     )
     result = {
+        "status": "partial",
+        "incomplete_reasons": [
+            "the real OutputTransformer has not been applied to raw product-full output",
+            "final Display P3 product output and its delta E comparison are not implemented",
+        ],
         "direct_lut_comparison": comparison,
         "shipping_full_direct": {
             "sample_count": count,
@@ -506,17 +544,21 @@ def run_end_to_end(engine, recipe: dict, table: np.ndarray, output_dir=None) -> 
             "purpose": "same P3 bake override as the formal LUT; direct/LUT interpolation only",
         },
         "product_full": {
+            "status": "partial",
+            "stage": "pre-output-transform",
             "sample_count": count,
             "tier": "full",
             "input_color_space": product_wire["input_color_space"],
+            "input_cctf_decoding": product_wire["input_cctf_decoding"],
             "output_color_space": product_wire["output_color_space"],
+            "output_cctf_encoding": product_wire["output_cctf_encoding"],
             "auto_exposure_method": product_wire["auto_exposure_method"],
             "output_transform": {
                 "name": "withoutLightness",
                 "target": "Display P3",
                 "applied": False,
                 "delta_e00": None,
-                "reason": "raw ProPhoto product-full output is stored separately and is not mixed into P3 delta E",
+                "reason": "raw encoded ProPhoto product-full output is stored separately and is not mixed into P3 delta E",
             },
         },
         "approximation_differences": {
@@ -558,6 +600,14 @@ def generate_report(library, resources, recipe_path, preview_dir, output_dir, mo
             report["groups"]["end_to_end"] = run_end_to_end(
                 engine, recipe, table, output_dir=Path(output_dir),
             )
+    partial = any(group.get("status") == "partial" for group in report["groups"].values())
+    report["status"] = "partial" if partial else "complete"
+    if partial:
+        report["incomplete_reasons"] = [
+            reason
+            for group in report["groups"].values()
+            for reason in group.get("incomplete_reasons", [])
+        ]
     return report
 
 
@@ -596,6 +646,10 @@ def main(argv=None) -> int:
     if lut_only is not None and not lut_only["budget"]["passed"]:
         print(f"failed: LUT-only delta E budget exceeded; see {destination}", file=sys.stderr)
         return 2
+    if report.get("status") != "complete":
+        reasons = "; ".join(report.get("incomplete_reasons", [])) or "unfinished report group"
+        print(f"partial: {reasons}; see {destination}", file=sys.stderr)
+        return 3
     print(f"ok: {destination}")
     return 0
 
