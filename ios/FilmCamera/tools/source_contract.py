@@ -65,8 +65,8 @@ class SourceContractTests(unittest.TestCase):
                                 ensure_ascii=False) + "\n").encode("utf-8")
         self.assertEqual(canonical, raw)
         self.assertEqual("original.daylight_250d", recipe["id"])
-        self.assertEqual(1, recipe["schema_version"])
-        self.assertEqual(1, recipe["revision"])
+        self.assertEqual(2, recipe["schema_version"])
+        self.assertEqual(2, recipe["revision"])
         self.assertEqual(33, recipe["preview"]["lut_size"])
 
     def test_wire_uses_real_fields_and_preserves_every_default(self):
@@ -839,6 +839,14 @@ class SourceContractTests(unittest.TestCase):
         ]:
             self.assertIn(token, tests)
         self.assertNotIn("Task.sleep", tests)
+
+
+    def test_preview_asset_revision_corruption_differs_from_current_recipe(self):
+        recipe = json.loads(RECIPE.read_text(encoding="utf-8"))
+        tests = (HERE / "Tests/PreviewAssetTests.swift").read_text(encoding="utf-8")
+        corruption = re.search(r'\("recipe_revision",\s*(\d+)\)', tests)
+        self.assertIsNotNone(corruption)
+        self.assertNotEqual(recipe["revision"], int(corruption.group(1)))
 
 
 if __name__ == "__main__":

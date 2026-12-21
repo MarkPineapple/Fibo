@@ -202,7 +202,7 @@ final class PreviewAssetTests: XCTestCase {
         let corruptions: [(String, Any)] = [
             ("format", "other"),
             ("recipe_id", "other.recipe"),
-            ("recipe_revision", 2),
+            ("recipe_revision", 3),
             ("lut_file", "other.rgba32f"),
             ("lut_size", 32),
             ("data_type", "float16"),

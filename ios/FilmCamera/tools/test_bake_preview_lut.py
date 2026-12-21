@@ -158,7 +158,7 @@ class PreviewBakeTests(unittest.TestCase):
         expected = {
             "format": "spektralab.preview.rgb3d.v1",
             "recipe_id": "original.daylight_250d",
-            "recipe_revision": 1,
+            "recipe_revision": 2,
             "recipe_sha256": hashlib.sha256(raw).hexdigest(),
             "lut_file": "original.daylight_250d.rgba32f",
             "lut_sha256": hashlib.sha256(data).hexdigest(),
