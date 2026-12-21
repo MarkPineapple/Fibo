@@ -966,8 +966,7 @@ class SourceContractTests(unittest.TestCase):
 
         source = (HERE / "Sources/Camera/CapturedSource.swift").read_text(encoding="utf-8")
         for token in [
-            "let recipeID: String", "decodeIfPresent(String.self, forKey: .recipeID)",
-            "original.daylight_250d",
+            "let recipeID: String", "original.daylight_250d",
         ]:
             self.assertIn(token, source)
 
@@ -989,8 +988,11 @@ class SourceContractTests(unittest.TestCase):
         for token in [
             "static let currentSchemaVersion = 2", "let schemaVersion: Int",
             "case id, url, settings, recipeID, grainSeed, codec, width, height, createdAt, schemaVersion",
-            "decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1",
-            "decodeIfPresent(String.self, forKey: .recipeID)",
+            "if container.contains(.schemaVersion)",
+            "decodedSchemaVersion = try container.decode(Int.self, forKey: .schemaVersion)",
+            "decodedSchemaVersion = 1", "if container.contains(.recipeID)",
+            "decodedRecipeID = try container.decode(String.self, forKey: .recipeID)",
+            "decodedRecipeID = Self.historicalDaylightRecipeID",
             "decode(String.self, forKey: .recipeID)", "Self.historicalDaylightRecipeID",
             "func encode(to encoder: Encoder) throws",
             "encode(Self.currentSchemaVersion, forKey: .schemaVersion)",
@@ -1003,6 +1005,7 @@ class SourceContractTests(unittest.TestCase):
         decoder = source[source.index("init(from decoder:"):source.index("static func is12MP")]
         for token in ["decodedSchemaVersion == 1", "!decodedRecipeID.isEmpty", "1...Self.currentSchemaVersion"]:
             self.assertIn(token, decoder)
+        self.assertNotIn("decodeIfPresent", decoder)
         self.assertNotIn("RecipeStore", source)
 
         tests = (HERE / "Tests/CapturedSourceTests.swift").read_text(encoding="utf-8")
@@ -1010,7 +1013,8 @@ class SourceContractTests(unittest.TestCase):
             "testInboxPersistsImmutableCaptureSnapshot",
             "testLegacySourceWithoutRecipeIDDecodesAsHistoricalDaylight",
             "testVersion1WithExplicitRecipePreservesItAndMigratesToVersion2",
-            "testVersion2RequiresRecipeID", "testEmptyRecipeIDAndFutureSchemaAreRejected",
+            "testVersion2RequiresRecipeID", "testExplicitNullSchemaVersionIsRejected",
+            "testVersion1ExplicitNullRecipeIDIsRejected", "testEmptyRecipeIDAndFutureSchemaAreRejected",
             "testUnknownNonemptyRecipeIDSurvivesCodableRoundTrip",
             'object["schemaVersion"] as? Int, 2',
             'migrated["recipeID"] as? String, "original.daylight_250d"',
@@ -1080,6 +1084,8 @@ class SourceContractTests(unittest.TestCase):
             "testColdRecoveryPreservesThreeRecipesSettingsSeedsAndInterruptedStates",
             "testColdRecoveryPreservesUnknownNonemptyRecipeID",
             "testEmptyRecipeIDAndFutureSchemaBecomeUnreadableWithoutDeletingSources",
+            "testExplicitNullSchemaAndLegacyRecipeBecomeUnreadableWithoutRewritingOriginals",
+            "originalJobJSON", "NSNull()",
             "testAdoptRebuildsSourceURLAndSavedRecoveryCleansFolder",
             'persisted["schemaVersion"] as? Int, 2',
             'persisted["recipeID"] as? String, "original.daylight_250d"',

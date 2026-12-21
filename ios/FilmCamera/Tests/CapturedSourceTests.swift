@@ -113,6 +113,27 @@ final class CapturedSourceTests: XCTestCase {
         ))
     }
 
+    func testExplicitNullSchemaVersionIsRejected() throws {
+        var object = try encodedObject(makeSource())
+        object["schemaVersion"] = NSNull()
+
+        XCTAssertThrowsError(try JSONDecoder().decode(
+            CapturedSource.self,
+            from: try JSONSerialization.data(withJSONObject: object)
+        ))
+    }
+
+    func testVersion1ExplicitNullRecipeIDIsRejected() throws {
+        var object = try encodedObject(makeSource())
+        object["schemaVersion"] = 1
+        object["recipeID"] = NSNull()
+
+        XCTAssertThrowsError(try JSONDecoder().decode(
+            CapturedSource.self,
+            from: try JSONSerialization.data(withJSONObject: object)
+        ))
+    }
+
     func testEmptyRecipeIDAndFutureSchemaAreRejected() throws {
         var empty = try encodedObject(makeSource())
         empty["schemaVersion"] = 2

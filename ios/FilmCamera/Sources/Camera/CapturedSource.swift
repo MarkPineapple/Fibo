@@ -64,7 +64,12 @@ struct CapturedSource: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let decodedSchemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        let decodedSchemaVersion: Int
+        if container.contains(.schemaVersion) {
+            decodedSchemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        } else {
+            decodedSchemaVersion = 1
+        }
         guard (1...Self.currentSchemaVersion).contains(decodedSchemaVersion) else {
             throw DecodingError.dataCorruptedError(
                 forKey: .schemaVersion,
@@ -74,9 +79,12 @@ struct CapturedSource: Codable, Equatable, Sendable {
         }
         let decodedRecipeID: String
         if decodedSchemaVersion == 1 {
-            // Only the historical v1 payload may infer the original daylight recipe.
-            decodedRecipeID = try container.decodeIfPresent(String.self, forKey: .recipeID)
-                ?? Self.historicalDaylightRecipeID
+            // Only a genuinely absent v1 key may infer the historical daylight recipe.
+            if container.contains(.recipeID) {
+                decodedRecipeID = try container.decode(String.self, forKey: .recipeID)
+            } else {
+                decodedRecipeID = Self.historicalDaylightRecipeID
+            }
         } else {
             decodedRecipeID = try container.decode(String.self, forKey: .recipeID)
         }

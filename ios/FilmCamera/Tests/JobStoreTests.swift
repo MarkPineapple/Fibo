@@ -352,6 +352,67 @@ final class JobStoreTests: XCTestCase {
         }
     }
 
+    func testExplicitNullSchemaAndLegacyRecipeBecomeUnreadableWithoutRewritingOriginals() throws {
+        let root = temporaryJobRoot(), inbox = temporaryJobRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: inbox)
+        }
+        let store = JobStore(root: root)
+        let nullSchema = try persistJob(
+            store: store,
+            inboxRoot: inbox,
+            recipeID: "original.portrait_400",
+            settings: CaptureSettings(),
+            seed: 3,
+            state: .needsRetry
+        )
+        let nullRecipe = try persistJob(
+            store: store,
+            inboxRoot: inbox,
+            recipeID: "original.daylight_250d",
+            settings: CaptureSettings(),
+            seed: 4,
+            state: .needsRetry
+        )
+        try rewritePersistedSource(of: nullSchema, root: root) { source in
+            source["schemaVersion"] = NSNull()
+        }
+        try rewritePersistedSource(of: nullRecipe, root: root) { source in
+            source["schemaVersion"] = 1
+            source["recipeID"] = NSNull()
+        }
+        let jobs = [nullSchema, nullRecipe]
+        var originalJobJSON: [UUID: Data] = [:]
+        for job in jobs {
+            let file = root.appendingPathComponent(job.id.uuidString, isDirectory: true)
+                .appendingPathComponent("job.json")
+            originalJobJSON[job.id] = try Data(contentsOf: file)
+        }
+
+        let recovered = try store.loadRecovered()
+
+        XCTAssertTrue(recovered.isEmpty)
+        XCTAssertNotNil(store.recoveryWarning)
+        for job in jobs {
+            let folder = root.appendingPathComponent(job.id.uuidString, isDirectory: true)
+            let unreadable = folder.appendingPathExtension("unreadable")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+            guard FileManager.default.fileExists(atPath: unreadable.path) else {
+                XCTFail("explicit null must preserve the original task as unreadable")
+                continue
+            }
+            XCTAssertEqual(
+                try Data(contentsOf: unreadable.appendingPathComponent("source.heic")),
+                Data([0])
+            )
+            XCTAssertEqual(
+                try Data(contentsOf: unreadable.appendingPathComponent("job.json")),
+                originalJobJSON[job.id]
+            )
+        }
+    }
+
     private func persistJob(
         store: JobStore,
         inboxRoot: URL,
