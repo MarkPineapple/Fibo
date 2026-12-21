@@ -689,22 +689,26 @@ class SourceContractTests(unittest.TestCase):
         for token in [
             "var rejectionHandler: (@Sendable (UInt64, String) -> Void)?",
             "var validFrameHandler: (@Sendable (UInt64) -> Void)?",
-            "func isRejectionDeliveryCurrent(token: UInt64, reason: String) -> Bool",
-            "func isValidFrameDeliveryCurrent(token: UInt64) -> Bool",
+            "func commitRejectionDelivery(", "func commitValidFrameDelivery(",
+            "model.rejectInput(reason: reason)", "model.recoverInput()",
             "delivery.handler(delivery.token, delivery.reason)", "handler(token)",
         ]:
             self.assertIn(token, renderer)
         app = (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8")
         for token in [
             "func connectPreviewInputCallbacks", "MainActor.assumeIsolated",
-            "renderer.isRejectionDeliveryCurrent(token: token, reason: reason)",
-            "renderer.isValidFrameDeliveryCurrent(token: token)",
+            "renderer.commitRejectionDelivery(token: token, reason: reason, model: previewModel)",
+            "renderer.commitValidFrameDelivery(token: token, model: previewModel)",
             "previewModel.inactive()", "func synchronizeRendering()", "guard latestPhase == .active",
         ]:
             self.assertIn(token, app)
         callback = app[app.index("func connectPreviewInputCallbacks"):]
         callback = callback[:callback.index("@MainActor\nprivate struct CameraRootView")]
-        self.assertNotIn("Task { @MainActor in", callback)
+        for forbidden in [
+            "Task { @MainActor in", "isRejectionDeliveryCurrent", "isValidFrameDeliveryCurrent",
+            "previewModel.rejectInput", "previewModel.recoverInput", "renderer.setRenderingEnabled",
+        ]:
+            self.assertNotIn(forbidden, callback)
         model_tests = (HERE / "Tests/CameraPreviewModelTests.swift").read_text(encoding="utf-8")
         for token in [
             "testStaleRejectionDeliveryAfterActivateDoesNotChangeModel",
@@ -716,6 +720,35 @@ class SourceContractTests(unittest.TestCase):
             self.assertIn(token, model_tests)
         camera_tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
         self.assertIn("testDelayedStartFinishingInInactiveCannotEnablePreview", camera_tests)
+
+    def test_task7_review3_atomic_delivery_commit_and_controlled_interleavings(self):
+        renderer = (HERE / "Sources/Preview/MetalPreviewRenderer.swift").read_text(encoding="utf-8")
+        self.assertNotIn("func isRejectionDeliveryCurrent", renderer)
+        self.assertNotIn("func isValidFrameDeliveryCurrent", renderer)
+        self.assertIn("private func applyRenderingEnabledLocked(_ enabled: Bool) -> Bool", renderer)
+        for name, validation, mutation in [
+            ("commitRejectionDelivery", "lastRejection == reason", "model.rejectInput(reason: reason)"),
+            ("commitValidFrameDelivery", "lastRejection == nil", "model.recoverInput()"),
+        ]:
+            start = renderer.index(f"func {name}(")
+            end = renderer.index("\n    func ", start + 1)
+            body = renderer[start:end]
+            final_unlock = body.rindex("lock.unlock()")
+            self.assertLess(body.index("rejectionToken == token"), body.index(validation))
+            self.assertLess(body.index(validation), body.index("pauseDeliveryCommitForTesting()"))
+            self.assertLess(body.index("pauseDeliveryCommitForTesting()"), body.index(mutation))
+            self.assertLess(body.index(mutation), body.index("applyRenderingEnabledLocked(model.metalRendererEnabled)"))
+            self.assertLess(body.index("applyRenderingEnabledLocked(model.metalRendererEnabled)"), final_unlock)
+            self.assertLess(final_unlock, body.index("requestDraw()"))
+            self.assertNotIn("setRenderingEnabled(", body)
+        tests = (HERE / "Tests/CameraPreviewModelTests.swift").read_text(encoding="utf-8")
+        for token in [
+            "installDeliveryCommitGateForTesting", "installCameraEventSignalForTesting",
+            "testValidFrameDuringRejectionCommitRecoversAndReenablesRenderer",
+            "testRejectionDuringRecoveryCommitEndsRejectedAndDisabled",
+        ]:
+            self.assertIn(token, tests)
+        self.assertNotIn("Task.sleep", tests)
 
 
 if __name__ == "__main__":

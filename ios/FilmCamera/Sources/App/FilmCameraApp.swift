@@ -125,21 +125,17 @@ func connectPreviewInputCallbacks(
     renderer: MetalPreviewRenderer,
     previewModel: CameraPreviewModel
 ) {
-    // Renderer delivers on the main queue. Validate and mutate in that same actor job.
+    // Renderer delivers on the main queue. Commit validation and both state changes atomically.
     renderer.rejectionHandler = { [weak previewModel, weak renderer] token, reason in
         MainActor.assumeIsolated {
-            guard let previewModel, let renderer,
-                  renderer.isRejectionDeliveryCurrent(token: token, reason: reason) else { return }
-            previewModel.rejectInput(reason: reason)
-            renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
+            guard let previewModel, let renderer else { return }
+            renderer.commitRejectionDelivery(token: token, reason: reason, model: previewModel)
         }
     }
     renderer.validFrameHandler = { [weak previewModel, weak renderer] token in
         MainActor.assumeIsolated {
-            guard let previewModel, let renderer,
-                  renderer.isValidFrameDeliveryCurrent(token: token) else { return }
-            previewModel.recoverInput()
-            renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
+            guard let previewModel, let renderer else { return }
+            renderer.commitValidFrameDelivery(token: token, model: previewModel)
         }
     }
 }

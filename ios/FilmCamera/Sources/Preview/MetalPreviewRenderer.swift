@@ -86,6 +86,13 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private var renderingEnabled = true
     private var rejectionStorage: (@Sendable (UInt64, String) -> Void)?
     private var validFrameStorage: (@Sendable (UInt64) -> Void)?
+#if DEBUG
+    private var deliveryCommitGateForTesting: (
+        entered: DispatchSemaphore,
+        resume: DispatchSemaphore
+    )?
+    private var cameraEventSignalForTesting: DispatchSemaphore?
+#endif
 
     var rejectionHandler: (@Sendable (UInt64, String) -> Void)? {
         get {
@@ -113,30 +120,63 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         }
     }
 
-    func isRejectionDeliveryCurrent(token: UInt64, reason: String) -> Bool {
+    @MainActor
+    @discardableResult
+    func commitRejectionDelivery(
+        token: UInt64,
+        reason: String,
+        model: CameraPreviewModel
+    ) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return rejectionToken == token && lastRejection == reason
+        guard rejectionToken == token, lastRejection == reason else {
+            lock.unlock()
+            return false
+        }
+#if DEBUG
+        pauseDeliveryCommitForTesting()
+#endif
+        model.rejectInput(reason: reason)
+        let shouldDraw = applyRenderingEnabledLocked(model.metalRendererEnabled)
+        lock.unlock()
+        if shouldDraw { requestDraw() }
+        return true
     }
 
-    func isValidFrameDeliveryCurrent(token: UInt64) -> Bool {
+    @MainActor
+    @discardableResult
+    func commitValidFrameDelivery(
+        token: UInt64,
+        model: CameraPreviewModel
+    ) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return rejectionToken == token && lastRejection == nil
+        guard rejectionToken == token, lastRejection == nil else {
+            lock.unlock()
+            return false
+        }
+#if DEBUG
+        pauseDeliveryCommitForTesting()
+#endif
+        model.recoverInput()
+        let shouldDraw = applyRenderingEnabledLocked(model.metalRendererEnabled)
+        lock.unlock()
+        if shouldDraw { requestDraw() }
+        return true
     }
 
     func setRenderingEnabled(_ enabled: Bool) {
         lock.lock()
-        guard renderingEnabled != enabled else {
-            lock.unlock()
-            return
-        }
+        let shouldDraw = applyRenderingEnabledLocked(enabled)
+        lock.unlock()
+        if shouldDraw { requestDraw() }
+    }
+
+    private func applyRenderingEnabledLocked(_ enabled: Bool) -> Bool {
+        guard renderingEnabled != enabled else { return false }
         renderingEnabled = enabled
         latest = nil
         generation += 1
         rejectionToken += 1
-        lock.unlock()
-        if enabled { requestDraw() }
+        return enabled
     }
 
     // Explicit housekeeping only; no per-frame async closure or frame-state reset.
@@ -258,6 +298,9 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     }
 
     private func acceptValidFrame(_ incoming: LatestFrame?) {
+#if DEBUG
+        signalCameraEventForTesting()
+#endif
         lock.lock()
         if renderingEnabled, let incoming {
             latest = incoming
@@ -275,6 +318,9 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     }
 
     func rejectPreviewFrame(reason: String) {
+#if DEBUG
+        signalCameraEventForTesting()
+#endif
         lock.lock()
         generation += 1
         latest = nil
@@ -637,6 +683,39 @@ extension MetalPreviewRenderer {
         lock.lock()
         defer { lock.unlock() }
         return renderingEnabled
+    }
+
+    func installDeliveryCommitGateForTesting() -> (
+        entered: DispatchSemaphore,
+        resume: DispatchSemaphore
+    ) {
+        let gate = (
+            entered: DispatchSemaphore(value: 0),
+            resume: DispatchSemaphore(value: 0)
+        )
+        lock.lock()
+        deliveryCommitGateForTesting = gate
+        lock.unlock()
+        return gate
+    }
+
+    func installCameraEventSignalForTesting() -> DispatchSemaphore {
+        let signal = DispatchSemaphore(value: 0)
+        cameraEventSignalForTesting = signal
+        return signal
+    }
+
+    private func pauseDeliveryCommitForTesting() {
+        guard let gate = deliveryCommitGateForTesting else { return }
+        deliveryCommitGateForTesting = nil
+        gate.entered.signal()
+        gate.resume.wait()
+    }
+
+    private func signalCameraEventForTesting() {
+        let signal = cameraEventSignalForTesting
+        cameraEventSignalForTesting = nil
+        signal?.signal()
     }
 
     func simulateValidFrameForTesting() {

@@ -456,6 +456,98 @@ final class CameraPreviewModelTests: XCTestCase {
         XCTAssertTrue(model.metalRendererEnabled)
     }
 
+    func testValidFrameDuringRejectionCommitRecoversAndReenablesRenderer() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let spy = PreviewAssetPreparerSpy()
+        let (model, asset) = try await makeReadyModel(device: device, spy: spy)
+        let renderer = try MetalPreviewRenderer(device: device)
+        connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
+        let rejectionHandler = renderer.rejectionHandler
+        let validFrameHandler = renderer.validFrameHandler
+        renderer.rejectionHandler = nil
+        renderer.validFrameHandler = nil
+        renderer.activate(asset)
+        renderer.rejectPreviewFrame(reason: "rejection commit")
+        let rejectionToken = renderer.currentRejectionTokenForTesting()
+        let commitGate = renderer.installDeliveryCommitGateForTesting()
+        let eventAttempted = renderer.installCameraEventSignalForTesting()
+        let commitReturned = expectation(description: "rejection commit returned")
+        let cameraEventFinished = expectation(description: "valid camera event finished")
+        let cameraQueue = DispatchQueue(label: "CameraPreviewModelTests.valid-camera")
+        let releaseQueue = DispatchQueue(label: "CameraPreviewModelTests.valid-release")
+
+        DispatchQueue.main.async {
+            rejectionHandler?(rejectionToken, "rejection commit")
+            commitReturned.fulfill()
+        }
+        cameraQueue.async {
+            commitGate.entered.wait()
+            renderer.simulateValidFrameForTesting()
+            DispatchQueue.main.async { cameraEventFinished.fulfill() }
+        }
+        releaseQueue.async {
+            eventAttempted.wait()
+            commitGate.resume.signal()
+        }
+        await fulfillment(of: [commitReturned, cameraEventFinished], timeout: 1)
+
+        let recoveryToken = renderer.currentRejectionTokenForTesting()
+        validFrameHandler?(recoveryToken)
+
+        XCTAssertEqual(model.status, .ready(recipeID: "test.A"))
+        XCTAssertFalse(model.showsNativePreview)
+        XCTAssertTrue(model.metalRendererEnabled)
+        XCTAssertTrue(renderer.isRenderingEnabledForTesting)
+    }
+
+    func testRejectionDuringRecoveryCommitEndsRejectedAndDisabled() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let spy = PreviewAssetPreparerSpy()
+        let (model, asset) = try await makeReadyModel(device: device, spy: spy)
+        let renderer = try MetalPreviewRenderer(device: device)
+        connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
+        let rejectionHandler = renderer.rejectionHandler
+        let validFrameHandler = renderer.validFrameHandler
+        renderer.rejectionHandler = nil
+        renderer.validFrameHandler = nil
+        renderer.activate(asset)
+        renderer.rejectPreviewFrame(reason: "initial rejection")
+        let initialToken = renderer.currentRejectionTokenForTesting()
+        rejectionHandler?(initialToken, "initial rejection")
+        XCTAssertFalse(renderer.isRenderingEnabledForTesting)
+        renderer.simulateValidFrameForTesting()
+        let recoveryToken = renderer.currentRejectionTokenForTesting()
+        let commitGate = renderer.installDeliveryCommitGateForTesting()
+        let eventAttempted = renderer.installCameraEventSignalForTesting()
+        let commitReturned = expectation(description: "recovery commit returned")
+        let cameraEventFinished = expectation(description: "new rejection camera event finished")
+        let cameraQueue = DispatchQueue(label: "CameraPreviewModelTests.rejection-camera")
+        let releaseQueue = DispatchQueue(label: "CameraPreviewModelTests.rejection-release")
+
+        DispatchQueue.main.async {
+            validFrameHandler?(recoveryToken)
+            commitReturned.fulfill()
+        }
+        cameraQueue.async {
+            commitGate.entered.wait()
+            renderer.rejectPreviewFrame(reason: "new rejection during recovery")
+            DispatchQueue.main.async { cameraEventFinished.fulfill() }
+        }
+        releaseQueue.async {
+            eventAttempted.wait()
+            commitGate.resume.signal()
+        }
+        await fulfillment(of: [commitReturned, cameraEventFinished], timeout: 1)
+
+        let newRejectionToken = renderer.currentRejectionTokenForTesting()
+        rejectionHandler?(newRejectionToken, "new rejection during recovery")
+
+        XCTAssertEqual(model.status, .nativeFallback(reason: "new rejection during recovery"))
+        XCTAssertTrue(model.showsNativePreview)
+        XCTAssertFalse(model.metalRendererEnabled)
+        XCTAssertFalse(renderer.isRenderingEnabledForTesting)
+    }
+
     private func makeReadyModel(
         device: MTLDevice,
         spy: PreviewAssetPreparerSpy,
