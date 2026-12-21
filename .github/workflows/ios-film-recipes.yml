@@ -1,0 +1,103 @@
+name: iOS film recipes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CI_ARTIFACT_ROOT: ${{ runner.temp }}/ios-film-recipes
+
+jobs:
+  validate-and-build:
+    name: Validate recipes and build unsigned app
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: ios/FilmCamera/tools/requirements-recipes.txt
+
+      - name: Recipe dependencies
+        run: |
+          python3 -m pip install --requirement ios/FilmCamera/tools/requirements-recipes.txt
+          python3 -c "import numpy; print('NumPy', numpy.__version__)"
+
+      - name: Xcode 26.6
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app
+          xcodebuild -version
+
+      - name: Metal toolchain
+        run: |
+          xcrun -sdk macosx metal --version
+          xcrun -sdk macosx --find metallib
+          xcrun -sdk iphoneos --find metal
+          xcrun -sdk iphoneos --find metallib
+
+      - name: XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Engine, recipe validation, and unsigned app
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$CI_ARTIFACT_ROOT/Logs"
+          bash ios/FilmCamera/tools/ci_ios_recipes.sh 2>&1 | tee "$CI_ARTIFACT_ROOT/Logs/ci_ios_recipes.log"
+
+      - name: Record validation boundary
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$CI_ARTIFACT_ROOT/Logs"
+          cat > "$CI_ARTIFACT_ROOT/Logs/VALIDATION-BOUNDARY.md" <<'EOF'
+          # Validation boundary
+
+          This manual job compiles the real macOS and iOS engines, bakes and rebakes
+          the three current preview assets, runs host-side numerical checks, and
+          attempts generic iOS Debug and Release builds without code signing.
+
+          It does not run XCTest, install on a physical device, exercise a camera,
+          assess Display P3 visually, measure device performance, sign or export an
+          IPA, push commits, or publish a release. The unsigned app zip is not an IPA.
+          End-to-end colour reports retain their documented partial status when the
+          final product Display P3 comparison is unavailable. Python-reference
+          parity is not run because this checkout does not provision the external
+          reference tree. Local static checks alone are not evidence that this cloud
+          job ran or passed; use the job status, reports, and logs as the run record.
+          EOF
+
+      - name: Upload recipe and build artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-film-recipes-${{ github.run_id }}
+          if-no-files-found: error
+          path: |
+            ${{ env.CI_ARTIFACT_ROOT }}/Generated/Resources/Preview/
+            ${{ env.CI_ARTIFACT_ROOT }}/Rebake/Resources/Preview/
+            ${{ env.CI_ARTIFACT_ROOT }}/Validation/
+            ios/build/preview-iphoneos/preview.metallib
+            engine/build/spektralab.metallib
+            ${{ env.CI_ARTIFACT_ROOT }}/App/EngineResources/
+            ${{ env.CI_ARTIFACT_ROOT }}/FilmCamera-unsigned.app.zip
+            ${{ env.CI_ARTIFACT_ROOT }}/FilmCamera-unsigned.app.zip.sha256
+
+      - name: Upload logs and validation boundary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-film-recipes-logs-${{ github.run_id }}
+          if-no-files-found: warn
+          path: ${{ env.CI_ARTIFACT_ROOT }}/Logs/

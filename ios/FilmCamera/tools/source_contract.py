@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import json
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -1250,6 +1252,19 @@ class SourceContractTests(unittest.TestCase):
             "testAssemblyUsesPersistedSelectionAndSharedRecipeStoreOnRendererFailure",
             renderer_tests,
         )
+
+
+    def test_phase4_task7_manual_macos_ci_contract(self):
+        test_path = HERE / "tools/test_ios_recipe_workflow.py"
+        self.assertTrue(test_path.is_file(), f"missing workflow contract: {test_path}")
+        result = subprocess.run(
+            [sys.executable, str(test_path)],
+            cwd=HERE,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
