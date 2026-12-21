@@ -18,7 +18,7 @@
 - 新配方首轮沿用日光其余参数，只是待评审配方，不得宣称肤色、夜景、红衣或混合光审美达标。
 - full wire 不得包含 `lut_mode`；完整成片保持 ProPhoto 输入／输出、balanced auto exposure、完整空间／随机模型和既有 OutputTransformer。
 - 预览 LUT 为 33³、Display P3 encoded → Display P3 encoded、`z=B,y=G,x=R; R fastest`、little-endian RGB float32，长度严格为 `33^3 × 3 × 4 = 431244` bytes。
-- Profile 资源中的 `null` 由 `engine/src/core/json.cpp` 转为 NaN。Portra 400 允许 `channel_density`、`base_density`、`midscale_neutral_density` 的既有 null；Portra Endura 允许 `channel_density`、`midscale_neutral_density` 的既有 null。不得清洗或重写 Profile；其他 null／NaN 和一切 Inf 必须拒绝，材料 SHA 锁固定准确字节。
+- Profile 资源中的 `null` 由 `engine/src/core/json.cpp` 转为 NaN。实际锁定的五份材料按股票保留既有测量缺失：Vision3 250D、Portra 400、Vision3 500T 允许 `channel_density`、`base_density`、`midscale_neutral_density`；Portra Endura 和 2383 允许 `channel_density`、`midscale_neutral_density`。`info.target_print: null` 是非数值元数据，不属于测量数组白名单。不得清洗或重写 Profile；其他 data null／NaN 和一切 Inf 必须拒绝，材料 SHA 锁固定准确字节。
 - minilab 现有 pair key 为 `kodak_portra_400|kodak_portra_endura`，sRGB 文件 `kodak_portra_400__kodak_portra_endura.lut3d`，ProPhoto RGB 文件 `kodak_portra_400__kodak_portra_endura_pp.lut3d`。二者 side=65，文件长度为 `28 + 65^3 × 3 × 4 = 3295528` bytes；`hash` 是整个文件的 FNV-1a 64，不是预览 SHA-256。
 - 材料 staging 默认从指定 Git revision 读取 blob，保留 LF 和二进制字节，再按 `build_engine_ios.sh` 覆盖 product profiles、PRODUCT_PROFILES_NOTICE 来源和 neutral colour filters。不得用 Windows 工作树 CRLF 字节生成锁。
 - iPhone 无外部 JSON、路径或 URL 入口；未知、空白、篡改或 SHA 不匹配资源明确失败。预览加载保留 generation、requestedRecipeID、旧 activeAsset、foreground 与 GPU rejection 契约。
