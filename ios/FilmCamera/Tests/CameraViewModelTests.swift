@@ -40,6 +40,7 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
     private var settingsSnapshots: [CaptureSettings] = []
     private var seeds: [Int] = []
     private var sourceIDs: [UUID] = []
+    private var sourceDimensions: [(width: Int, height: Int)] = []
     private var stopped = false
     private var captures = 0
     private var starts = 0
@@ -56,6 +57,9 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
     var capturedSettings: [CaptureSettings] { lock.lock(); defer { lock.unlock() }; return settingsSnapshots }
     var capturedSeeds: [Int] { lock.lock(); defer { lock.unlock() }; return seeds }
     var capturedSourceIDs: [UUID] { lock.lock(); defer { lock.unlock() }; return sourceIDs }
+    var capturedDimensions: [(width: Int, height: Int)] {
+        lock.lock(); defer { lock.unlock() }; return sourceDimensions
+    }
     var stopCalled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
     var captureCount: Int { lock.lock(); defer { lock.unlock() }; return captures }
     var startCount: Int { lock.lock(); defer { lock.unlock() }; return starts }
@@ -119,6 +123,7 @@ private final class CameraDrivingSpy: CameraDriving, @unchecked Sendable {
         settingsSnapshots.append(settings)
         seeds.append(grainSeed)
         sourceIDs.append(id)
+        sourceDimensions.append((width: 4032, height: 3024))
         captures += 1
         lock.unlock()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -416,6 +421,53 @@ final class CameraViewModelTests: XCTestCase {
         XCTAssertEqual(settings.settings, settingsBefore)
         XCTAssertEqual(processor.preparedIDs, ids)
         XCTAssertEqual(processor.seeds, seeds)
+        XCTAssertTrue(coordinator.jobs.isEmpty)
+    }
+
+    func testPreviewRendererInitializationFailureKeeps12MPCaptureAvailable() async throws {
+        let suite = "FilmCameraTests.Settings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = temporaryJobRoot()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let preview = assembleCameraPreview(
+            device: device,
+            rendererFactory: { _, _ in throw PreviewRendererError.missingLibrary }
+        )
+        let camera = CameraDrivingSpy()
+        let processor = ProcessingSpy()
+        let coordinator = RenderCoordinator(
+            store: JobStore(root: root),
+            processor: processor,
+            memory: MemoryPolicySpy(allowed: true)
+        )
+        let model = CameraViewModel(
+            settings: SettingsStore(defaults: defaults),
+            camera: camera,
+            coordinator: coordinator
+        )
+
+        await model.start()
+        XCTAssertTrue(model.ready)
+        XCTAssertNil(preview.renderer)
+        XCTAssertTrue(preview.model.showsNativePreview)
+        XCTAssertEqual(
+            preview.model.status,
+            .nativeFallback(reason: String(describing: PreviewRendererError.missingLibrary))
+        )
+
+        try await model.shutter(orientation: .portrait)
+        await coordinator.drainForTesting()
+
+        XCTAssertEqual(camera.captureCount, 1)
+        let dimensions = try XCTUnwrap(camera.capturedDimensions.first)
+        XCTAssertEqual(dimensions.width, 4032)
+        XCTAssertEqual(dimensions.height, 3024)
+        XCTAssertEqual(processor.preparedIDs, camera.capturedSourceIDs)
+        XCTAssertEqual(processor.savedAssetIDs.count, 1)
         XCTAssertTrue(coordinator.jobs.isEmpty)
     }
 }

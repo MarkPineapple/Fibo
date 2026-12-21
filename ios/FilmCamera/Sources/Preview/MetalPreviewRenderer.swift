@@ -60,7 +60,19 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         let frame: LatestFrame
         let asset: PreviewAsset
         let uniforms: PreviewUniforms
-        let generation: UInt64
+        let commandID: UInt64
+    }
+
+    private struct InputRejection {
+        let reason: String
+        let order: UInt64
+    }
+
+    private struct GPURejection {
+        let asset: PreviewAsset
+        let commandID: UInt64
+        let reason: String
+        let order: UInt64
     }
 
     private struct RejectionDelivery {
@@ -81,7 +93,20 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private var drawableScale: Double = 1
     private weak var view: MTKView?
     private var generation: UInt64 = 0
-    private var lastRejection: String?
+    private var inputRejection: InputRejection?
+    private var gpuRejection: GPURejection?
+    private var rejectionOrder: UInt64 = 0
+    private var nextCommandID: UInt64 = 0
+    private var lastSuccessfulCommandID: UInt64 = 0
+    private var lastRejection: String? {
+        if let inputRejection {
+            if let gpuRejection, gpuRejection.order > inputRejection.order {
+                return gpuRejection.reason
+            }
+            return inputRejection.reason
+        }
+        return gpuRejection?.reason
+    }
     private var rejectionToken: UInt64 = 0
     private var renderingEnabled = true
     private var rejectionStorage: (@Sendable (UInt64, String) -> Void)?
@@ -235,17 +260,38 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         updateDrawableSize(for: view)
     }
 
+    func prepareForReload() {
+        lock.lock()
+        // Invalidate every old-asset completion before the asynchronous resource load begins.
+        asset = nil
+        latest = nil
+        generation += 1
+        rejectionToken += 1
+        inputRejection = nil
+        gpuRejection = nil
+        lock.unlock()
+    }
+
     func activate(_ asset: PreviewAsset) {
         lock.lock()
         guard self.asset !== asset else {
             lock.unlock()
             return
         }
+        let previousRejection = lastRejection
         self.asset = asset
         generation += 1
         rejectionToken += 1
-        lastRejection = nil
+        // A new asset is a new GPU attempt; it never inherits the old asset's command error.
+        gpuRejection = nil
+        let delivery: RejectionDelivery?
+        if previousRejection != nil, let currentRejection = lastRejection {
+            delivery = makeRejectionDeliveryLocked(reason: currentRejection)
+        } else {
+            delivery = nil
+        }
         lock.unlock()
+        notifyRejection(delivery)
         requestDraw()
     }
 
@@ -302,18 +348,22 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         signalCameraEventForTesting()
 #endif
         lock.lock()
+        let previousRejection = lastRejection
         if renderingEnabled, let incoming {
             latest = incoming
             generation += 1
         }
-        let recovered = lastRejection != nil
-        if recovered {
-            rejectionToken += 1
-            lastRejection = nil
-        }
-        let shouldDraw = renderingEnabled && incoming != nil
+        // CPU input recovery never clears a GPU command failure.
+        inputRejection = nil
+        let delivery = rejectionTransitionLocked(previousRejection: previousRejection)
+        let recovered = previousRejection != nil && lastRejection == nil
+        let shouldDraw = renderingEnabled && incoming != nil && gpuRejection == nil
         lock.unlock()
-        if recovered { notifyValidFrame() }
+        if let delivery {
+            notifyRejection(delivery)
+        } else if recovered {
+            notifyValidFrame()
+        }
         if shouldDraw { requestDraw() }
     }
 
@@ -324,27 +374,88 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         lock.lock()
         generation += 1
         latest = nil
-        let delivery = rejectionDeliveryLocked(reason: reason)
+        let previousRejection = lastRejection
+        rejectionOrder += 1
+        inputRejection = InputRejection(reason: reason, order: rejectionOrder)
+        let delivery = rejectionTransitionLocked(previousRejection: previousRejection)
         lock.unlock()
         notifyRejection(delivery)
     }
 
-    private func handleCommandFailure(reason: String, commandGeneration: UInt64) {
+    private func handleCommandFailure(reason: String, asset: PreviewAsset, commandID: UInt64) {
         lock.lock()
-        guard renderingEnabled, commandGeneration == generation else {
+        guard self.asset === asset, commandID > lastSuccessfulCommandID else {
+            lock.unlock()
+            return
+        }
+        if let rejection = gpuRejection,
+           rejection.asset === asset,
+           commandID <= rejection.commandID {
             lock.unlock()
             return
         }
         latest = nil
-        let delivery = rejectionDeliveryLocked(reason: reason)
+        let previousRejection = lastRejection
+        let order: UInt64
+        if let rejection = gpuRejection,
+           rejection.asset === asset,
+           rejection.reason == reason,
+           isGPURejectionCurrentLocked() {
+            order = rejection.order
+        } else {
+            rejectionOrder += 1
+            order = rejectionOrder
+        }
+        gpuRejection = GPURejection(
+            asset: asset,
+            commandID: commandID,
+            reason: reason,
+            order: order
+        )
+        let delivery = rejectionTransitionLocked(previousRejection: previousRejection)
         lock.unlock()
         notifyRejection(delivery)
     }
 
-    private func rejectionDeliveryLocked(reason: String) -> RejectionDelivery? {
-        if lastRejection == reason { return nil }
-        lastRejection = reason
+    private func handleCommandSuccess(asset: PreviewAsset, commandID: UInt64) {
+        lock.lock()
+        guard self.asset === asset, commandID > lastSuccessfulCommandID else {
+            lock.unlock()
+            return
+        }
+        lastSuccessfulCommandID = commandID
+        guard let rejection = gpuRejection,
+              rejection.asset === asset,
+              commandID > rejection.commandID else {
+            lock.unlock()
+            return
+        }
+        let previousRejection = lastRejection
+        gpuRejection = nil
+        let delivery = rejectionTransitionLocked(previousRejection: previousRejection)
+        let recovered = previousRejection != nil && lastRejection == nil
+        lock.unlock()
+        if let delivery {
+            notifyRejection(delivery)
+        } else if recovered {
+            notifyValidFrame()
+        }
+    }
+
+    private func isGPURejectionCurrentLocked() -> Bool {
+        guard let gpuRejection else { return false }
+        guard let inputRejection else { return true }
+        return gpuRejection.order > inputRejection.order
+    }
+
+    private func rejectionTransitionLocked(previousRejection: String?) -> RejectionDelivery? {
+        guard previousRejection != lastRejection else { return nil }
         rejectionToken += 1
+        guard let currentRejection = lastRejection else { return nil }
+        return makeRejectionDeliveryLocked(reason: currentRejection)
+    }
+
+    private func makeRejectionDeliveryLocked(reason: String) -> RejectionDelivery? {
         guard let handler = rejectionStorage else { return nil }
         return RejectionDelivery(token: rejectionToken, reason: reason, handler: handler)
     }
@@ -414,7 +525,8 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         } catch {
             handleCommandFailure(
                 reason: String(describing: error),
-                commandGeneration: state.generation
+                asset: state.asset,
+                commandID: state.commandID
             )
         }
     }
@@ -422,7 +534,7 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
     private func snapshot() -> RenderState? {
         lock.lock()
         defer { lock.unlock() }
-        guard renderingEnabled, let latest, let asset else { return nil }
+        guard renderingEnabled, gpuRejection == nil, let latest, let asset else { return nil }
         var uniforms = self.uniforms ?? Self.defaultUniforms(asset: asset)
         uniforms.grainStrength = asset.grainStrength
         uniforms.halationStrength = asset.halationStrength
@@ -430,11 +542,12 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
         uniforms.seed = asset.previewSeed
         uniforms.halationRadius = asset.halationRadius
         uniforms.transferMode = latest.format.transfer.rawValue
+        nextCommandID += 1
         return RenderState(
             frame: latest,
             asset: asset,
             uniforms: uniforms,
-            generation: generation
+            commandID: nextCommandID
         )
     }
 
@@ -549,16 +662,21 @@ final class MetalPreviewRenderer: NSObject, PreviewFrameConsuming, MTKViewDelega
 
         let retainedFrame = state.frame
         let retainedAsset = state.asset
-        let commandGeneration = state.generation
+        let commandID = state.commandID
         commands.addCompletedHandler { [weak self] commands in
             withExtendedLifetime(retainedFrame) {}
             withExtendedLifetime(retainedAsset) {}
+            if commands.status == .completed && commands.error == nil {
+                self?.handleCommandSuccess(asset: retainedAsset, commandID: commandID)
+                return
+            }
             guard commands.status == .error || commands.error != nil else { return }
             let detail = commands.error?.localizedDescription
                 ?? "command buffer status=\(commands.status.rawValue)"
             self?.handleCommandFailure(
                 reason: String(describing: PreviewRendererError.metalFailure(detail)),
-                commandGeneration: commandGeneration
+                asset: retainedAsset,
+                commandID: commandID
             )
         }
         if let drawable { commands.present(drawable) }
@@ -626,7 +744,7 @@ extension MetalPreviewRenderer {
             frame: latest,
             asset: asset,
             uniforms: frameUniforms,
-            generation: currentGenerationForTesting()
+            commandID: makeCommandIDForTesting()
         )
         let commands = try encode(
             state: state,
@@ -722,8 +840,34 @@ extension MetalPreviewRenderer {
         acceptValidFrame(nil)
     }
 
-    func simulateCommandFailureForTesting(reason: String, generation: UInt64) {
-        handleCommandFailure(reason: reason, commandGeneration: generation)
+    func makeCommandIDForTesting() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        nextCommandID += 1
+        return nextCommandID
+    }
+
+    func currentGPURejectionForTesting() -> (
+        asset: PreviewAsset,
+        commandID: UInt64,
+        reason: String
+    )? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let gpuRejection else { return nil }
+        return (gpuRejection.asset, gpuRejection.commandID, gpuRejection.reason)
+    }
+
+    func simulateCommandFailureForTesting(
+        reason: String,
+        asset: PreviewAsset,
+        commandID: UInt64
+    ) {
+        handleCommandFailure(reason: reason, asset: asset, commandID: commandID)
+    }
+
+    func simulateCommandSuccessForTesting(asset: PreviewAsset, commandID: UInt64) {
+        handleCommandSuccess(asset: asset, commandID: commandID)
     }
 }
 #endif

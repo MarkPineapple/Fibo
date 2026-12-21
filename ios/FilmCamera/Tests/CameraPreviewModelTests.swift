@@ -334,6 +334,72 @@ final class CameraPreviewModelTests: XCTestCase {
         XCTAssertEqual(recorder.memoryWarningCount, 0)
     }
 
+    func testRendererInitializationFailureUsesActualReasonAndNativePreview() throws {
+        let reason = String(describing: PreviewRendererError.missingLibrary)
+        let model = CameraPreviewModel(
+            preparer: PreviewAssetPreparerSpy(),
+            notificationCenter: NotificationCenter(),
+            rendererUnavailableReason: reason
+        )
+
+        XCTAssertNil(model.activeAsset)
+        XCTAssertTrue(model.showsNativePreview)
+        XCTAssertFalse(model.metalRendererEnabled)
+        XCTAssertFalse(model.canReloadPreview)
+        XCTAssertEqual(model.status, .nativeFallback(reason: reason))
+        XCTAssertEqual(model.previewMessage, "原生取景：\(reason)")
+    }
+
+    func testReloadPreviewUsesNativePreparingAndActivatesNewAssetAfterGPURejection() async throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let spy = PreviewAssetPreparerSpy()
+        let renderer = try MetalPreviewRenderer(device: device)
+        let model = CameraPreviewModel(
+            preparer: spy,
+            notificationCenter: NotificationCenter(),
+            reloadHandler: { [weak renderer] in renderer?.prepareForReload() }
+        )
+        let oldAsset = try makeAsset(device: device, recipeID: "test.A", seed: 1)
+        let initial = model.select("test.A")
+        await spy.waitForRequest("test.A")
+        await spy.finish("test.A", with: oldAsset)
+        await initial.value
+        let newAsset = try makeAsset(device: device, recipeID: "test.A", seed: 2)
+        connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
+        renderer.activate(oldAsset)
+        let failedCommandID = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandFailureForTesting(
+            reason: "reload required", asset: oldAsset, commandID: failedCommandID
+        )
+        let rejectionToken = renderer.currentRejectionTokenForTesting()
+        renderer.rejectionHandler?(rejectionToken, "reload required")
+        XCTAssertTrue(model.showsNativePreview)
+        XCTAssertTrue(model.canReloadPreview)
+
+        let reload = model.reloadPreview()
+        XCTAssertNil(model.activeAsset)
+        XCTAssertNil(renderer.activeAssetForTesting())
+        XCTAssertNil(renderer.currentGPURejectionForTesting())
+        XCTAssertTrue(model.showsNativePreview)
+        XCTAssertEqual(model.status, .preparing(recipeID: "test.A", showingRecipeID: nil))
+        XCTAssertFalse(model.canReloadPreview)
+        let staleCommandID = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandFailureForTesting(
+            reason: "late old-asset failure", asset: oldAsset, commandID: staleCommandID
+        )
+        XCTAssertEqual(model.status, .preparing(recipeID: "test.A", showingRecipeID: nil))
+        await spy.waitForRequest("test.A", index: 1)
+        await spy.finish("test.A", requestIndex: 1, with: newAsset)
+        await reload.value
+        renderer.activate(newAsset)
+
+        XCTAssertTrue(model.activeAsset === newAsset)
+        XCTAssertEqual(model.status, .ready(recipeID: "test.A"))
+        XCTAssertNil(renderer.currentGPURejectionForTesting())
+        let count = await spy.loadCount("test.A")
+        XCTAssertEqual(count, 2)
+    }
+
     func testStaleRejectionDeliveryAfterActivateDoesNotChangeModel() async throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let spy = PreviewAssetPreparerSpy()
@@ -342,8 +408,10 @@ final class CameraPreviewModelTests: XCTestCase {
         let renderer = try MetalPreviewRenderer(device: device)
         connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
         renderer.activate(oldAsset)
-        let failedGeneration = renderer.currentGenerationForTesting()
-        renderer.simulateCommandFailureForTesting(reason: "stale after activate", generation: failedGeneration)
+        let failedCommandID = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandFailureForTesting(
+            reason: "stale after activate", asset: oldAsset, commandID: failedCommandID
+        )
         let staleToken = renderer.currentRejectionTokenForTesting()
 
         renderer.activate(newAsset)
@@ -360,11 +428,14 @@ final class CameraPreviewModelTests: XCTestCase {
         let renderer = try MetalPreviewRenderer(device: device)
         connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
         renderer.activate(asset)
-        let failedGeneration = renderer.currentGenerationForTesting()
-        renderer.simulateCommandFailureForTesting(reason: "stale after recovery", generation: failedGeneration)
+        let failedCommandID = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandFailureForTesting(
+            reason: "stale after recovery", asset: asset, commandID: failedCommandID
+        )
         let staleToken = renderer.currentRejectionTokenForTesting()
+        let successfulCommandID = renderer.makeCommandIDForTesting()
 
-        renderer.simulateValidFrameForTesting()
+        renderer.simulateCommandSuccessForTesting(asset: asset, commandID: successfulCommandID)
         renderer.rejectionHandler?(staleToken, "stale after recovery")
 
         XCTAssertEqual(model.status, .ready(recipeID: "test.A"))

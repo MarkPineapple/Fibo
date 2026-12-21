@@ -1,3 +1,4 @@
+import Metal
 import SwiftUI
 
 @main
@@ -140,6 +141,51 @@ func connectPreviewInputCallbacks(
     }
 }
 
+struct CameraPreviewAssembly {
+    let model: CameraPreviewModel
+    let renderer: MetalPreviewRenderer?
+}
+
+@MainActor
+func assembleCameraPreview(
+    device: MTLDevice,
+    bundle: Bundle = .main,
+    rendererFactory: (MTLDevice, Bundle) throws -> MetalPreviewRenderer = { device, bundle in
+        try MetalPreviewRenderer(device: device, bundle: bundle)
+    }
+) -> CameraPreviewAssembly {
+    let renderer: MetalPreviewRenderer?
+    let unavailableReason: String?
+    do {
+        renderer = try rendererFactory(device, bundle)
+        unavailableReason = nil
+    } catch {
+        renderer = nil
+        unavailableReason = String(describing: error)
+    }
+
+    let model = CameraPreviewModel(
+        preparer: BundlePreviewAssetPreparer(device: device),
+        bundle: bundle,
+        qualityHandler: { [weak renderer] quality in
+            renderer?.update(quality: quality)
+        },
+        memoryWarningHandler: { [weak renderer] in
+            renderer?.flushTextureCache()
+        },
+        rendererUnavailableReason: unavailableReason,
+        reloadHandler: { [weak renderer] in
+            renderer?.prepareForReload()
+        }
+    )
+    if let renderer {
+        connectPreviewInputCallbacks(renderer: renderer, previewModel: model)
+        renderer.update(quality: model.quality)
+        renderer.setRenderingEnabled(model.metalRendererEnabled)
+    }
+    return CameraPreviewAssembly(model: model, renderer: renderer)
+}
+
 @MainActor
 private struct CameraRootView: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -153,7 +199,7 @@ private struct CameraRootView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if let model, let camera, let previewModel, let renderer {
+            if let model, let camera, let previewModel {
                 CameraScreen(
                     model: model,
                     session: camera.session,
@@ -197,38 +243,30 @@ private struct CameraRootView: View {
 
     private func assembleCamera() async {
         guard model == nil, startupError == nil else { return }
+        let engine: EngineClient
         do {
-            let engine = try await Task.detached { try EngineClient(bundle: .main) }.value
-            let camera = CameraController()
-            let renderer = try MetalPreviewRenderer(device: engine.metalDevice)
-            let previewModel = CameraPreviewModel(
-                preparer: BundlePreviewAssetPreparer(device: engine.metalDevice),
-                qualityHandler: { [weak renderer] quality in
-                    guard let renderer else { return }
-                    renderer.update(quality: quality)
-                },
-                memoryWarningHandler: { [weak renderer] in
-                    guard let renderer else { return }
-                    renderer.flushTextureCache()
-                }
-            )
-            connectPreviewInputCallbacks(renderer: renderer, previewModel: previewModel)
-            camera.previewSink = renderer
-            renderer.update(quality: previewModel.quality)
-            renderer.setRenderingEnabled(previewModel.metalRendererEnabled)
-
-            let photos = SystemPhotoLibrary()
-            let processor = CaptureProcessor(renderer: engine, photos: photos)
-            let coordinator = RenderCoordinator(store: JobStore(), processor: processor, memory: CaptureMemoryPolicy())
-            let model = CameraViewModel(settings: SettingsStore(defaults: .standard), camera: camera, coordinator: coordinator)
-            self.camera = camera
-            self.model = model
-            self.previewModel = previewModel
-            self.renderer = renderer
-            previewModel.select(Daylight250D.id)
-            await phases.attach(model, previewModel: previewModel, renderer: renderer)
+            engine = try await Task.detached { try EngineClient(bundle: .main) }.value
         } catch {
             startupError = "胶片引擎启动失败，无法拍摄：\(error)"
+            return
         }
+
+        let camera = CameraController()
+        let preview = assembleCameraPreview(device: engine.metalDevice)
+        let previewModel = preview.model
+        if let renderer = preview.renderer {
+            camera.previewSink = renderer
+            previewModel.select(Daylight250D.id)
+        }
+
+        let photos = SystemPhotoLibrary()
+        let processor = CaptureProcessor(renderer: engine, photos: photos)
+        let coordinator = RenderCoordinator(store: JobStore(), processor: processor, memory: CaptureMemoryPolicy())
+        let model = CameraViewModel(settings: SettingsStore(defaults: .standard), camera: camera, coordinator: coordinator)
+        self.camera = camera
+        self.model = model
+        self.previewModel = previewModel
+        self.renderer = preview.renderer
+        await phases.attach(model, previewModel: previewModel, renderer: preview.renderer)
     }
 }

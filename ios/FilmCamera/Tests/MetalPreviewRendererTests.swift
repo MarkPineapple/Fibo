@@ -332,16 +332,18 @@ final class MetalPreviewRendererTests: XCTestCase {
 
         renderer.activate(oldAsset)
         renderer.consume(oldFrame)
-        let staleGeneration = renderer.currentGenerationForTesting()
+        let staleCommandID = renderer.makeCommandIDForTesting()
         renderer.activate(newAsset)
         renderer.consume(newFrame)
         renderer.simulateCommandFailureForTesting(
             reason: "stale injected command failure",
-            generation: staleGeneration
+            asset: oldAsset,
+            commandID: staleCommandID
         )
 
         XCTAssertTrue(renderer.activeAssetForTesting() === newAsset)
         XCTAssertTrue(renderer.hasLatestFrameForTesting())
+        XCTAssertNil(renderer.currentGPURejectionForTesting())
         wait(for: [unexpected], timeout: 0.2)
     }
 
@@ -354,23 +356,24 @@ final class MetalPreviewRendererTests: XCTestCase {
         let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(1, 0, 0) }
         renderer.activate(oldAsset)
         renderer.consume(frame)
-        let failedGeneration = renderer.currentGenerationForTesting()
+        let failedCommandID = renderer.makeCommandIDForTesting()
         let unexpected = expectation(description: "stale rejection after activation")
         unexpected.isInverted = true
         renderer.rejectionHandler = { _, _ in unexpected.fulfill() }
 
         renderer.simulateCommandFailureForTesting(
-            reason: "queued before activation", generation: failedGeneration
+            reason: "queued before activation", asset: oldAsset, commandID: failedCommandID
         )
         renderer.activate(newAsset)
         let drained = expectation(description: "activation main queue drained")
         DispatchQueue.main.async { drained.fulfill() }
         wait(for: [unexpected, drained], timeout: 0.2)
         XCTAssertTrue(renderer.activeAssetForTesting() === newAsset)
+        XCTAssertNil(renderer.currentGPURejectionForTesting())
     }
 
     @MainActor
-    func testQueuedRejectionIsInvalidatedByNewFrameBeforeMainDelivery() throws {
+    func testQueuedGPURejectionSurvivesNewFrameBeforeMainDelivery() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try MetalPreviewRenderer(device: device)
         let asset = try makeIdentityAsset(device: device, size: 2)
@@ -378,23 +381,26 @@ final class MetalPreviewRendererTests: XCTestCase {
         let newFrame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0, 1, 0) }
         renderer.activate(asset)
         renderer.consume(oldFrame)
-        let failedGeneration = renderer.currentGenerationForTesting()
-        let unexpected = expectation(description: "stale rejection after new frame")
-        unexpected.isInverted = true
-        renderer.rejectionHandler = { _, _ in unexpected.fulfill() }
+        let failedCommandID = renderer.makeCommandIDForTesting()
+        let received = expectation(description: "GPU rejection survives new frame")
+        renderer.rejectionHandler = { _, reason in
+            XCTAssertEqual(reason, "queued before new frame")
+            received.fulfill()
+        }
 
         renderer.simulateCommandFailureForTesting(
-            reason: "queued before new frame", generation: failedGeneration
+            reason: "queued before new frame", asset: asset, commandID: failedCommandID
         )
         renderer.consume(newFrame)
         let drained = expectation(description: "new frame main queue drained")
         DispatchQueue.main.async { drained.fulfill() }
-        wait(for: [unexpected, drained], timeout: 0.2)
+        wait(for: [received, drained], timeout: 1)
         XCTAssertTrue(renderer.hasLatestFrameForTesting())
+        XCTAssertEqual(renderer.currentGPURejectionForTesting()?.reason, "queued before new frame")
     }
 
     @MainActor
-    func testSameRejectionAfterValidFrameIsDeliveredExactlyOnce() throws {
+    func testSameGPURejectionAcrossNewFramesIsDeliveredExactlyOnce() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try MetalPreviewRenderer(device: device)
         let asset = try makeIdentityAsset(device: device, size: 2)
@@ -402,7 +408,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let newFrame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0, 1, 0) }
         renderer.activate(asset)
         renderer.consume(oldFrame)
-        let firstFailedGeneration = renderer.currentGenerationForTesting()
+        let firstFailedCommandID = renderer.makeCommandIDForTesting()
         let received = expectation(description: "exactly one current F rejection")
         received.expectedFulfillmentCount = 1
         received.assertForOverFulfill = true
@@ -412,16 +418,17 @@ final class MetalPreviewRendererTests: XCTestCase {
         }
 
         renderer.simulateCommandFailureForTesting(
-            reason: "F", generation: firstFailedGeneration
+            reason: "F", asset: asset, commandID: firstFailedCommandID
         )
         renderer.consume(newFrame)
-        let secondFailedGeneration = renderer.currentGenerationForTesting()
+        let secondFailedCommandID = renderer.makeCommandIDForTesting()
         renderer.simulateCommandFailureForTesting(
-            reason: "F", generation: secondFailedGeneration
+            reason: "F", asset: asset, commandID: secondFailedCommandID
         )
         let drained = expectation(description: "same rejection main queue drained")
         DispatchQueue.main.async { drained.fulfill() }
         wait(for: [received, drained], timeout: 1)
+        XCTAssertEqual(renderer.currentGPURejectionForTesting()?.commandID, secondFailedCommandID)
     }
 
     @MainActor
@@ -432,7 +439,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0.2, 0.4, 0.6) }
         renderer.activate(asset)
         renderer.consume(frame)
-        let failedGeneration = renderer.currentGenerationForTesting()
+        let failedCommandID = renderer.makeCommandIDForTesting()
         let old = expectation(description: "superseded rejection")
         old.isInverted = true
         let current = expectation(description: "current rejection")
@@ -445,7 +452,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         }
 
         renderer.simulateCommandFailureForTesting(
-            reason: "old queued rejection", generation: failedGeneration
+            reason: "old queued rejection", asset: asset, commandID: failedCommandID
         )
         renderer.rejectPreviewFrame(reason: "current rejection")
         let drained = expectation(description: "replacement rejection main queue drained")
@@ -460,7 +467,7 @@ final class MetalPreviewRendererTests: XCTestCase {
         let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0.2, 0.4, 0.6) }
         renderer.activate(asset)
         renderer.consume(frame)
-        let commandGeneration = renderer.currentGenerationForTesting()
+        let commandID = renderer.makeCommandIDForTesting()
         let received = expectation(description: "one deduplicated rejection")
         received.expectedFulfillmentCount = 1
         received.assertForOverFulfill = true
@@ -476,16 +483,60 @@ final class MetalPreviewRendererTests: XCTestCase {
         }
 
         renderer.simulateCommandFailureForTesting(
-            reason: "injected command failure", generation: commandGeneration
+            reason: "injected command failure", asset: asset, commandID: commandID
         )
         renderer.simulateCommandFailureForTesting(
-            reason: "injected command failure", generation: commandGeneration
+            reason: "injected command failure", asset: asset, commandID: commandID
         )
         wait(for: [received], timeout: 1)
         let drained = expectation(description: "main queue drained")
         DispatchQueue.main.async { drained.fulfill() }
         wait(for: [drained], timeout: 1)
         XCTAssertTrue(renderer.hasLatestFrameForTesting())
+        XCTAssertEqual(renderer.currentGPURejectionForTesting()?.reason, "injected command failure")
+    }
+
+    func testGPURejectionNeedsSuccessFromStrictlyNewerCommand() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        renderer.activate(asset)
+        let failedCommandID = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandFailureForTesting(
+            reason: "persistent GPU failure", asset: asset, commandID: failedCommandID
+        )
+
+        renderer.update(uniforms: makeUniforms())
+        renderer.simulateValidFrameForTesting()
+        renderer.simulateCommandSuccessForTesting(asset: asset, commandID: failedCommandID)
+        XCTAssertEqual(renderer.currentGPURejectionForTesting()?.reason, "persistent GPU failure")
+
+        let successfulCommandID = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandSuccessForTesting(asset: asset, commandID: successfulCommandID)
+        XCTAssertNil(renderer.currentGPURejectionForTesting())
+    }
+
+    func testOlderCommandFailureCannotOverrideNewerSuccess() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try MetalPreviewRenderer(device: device)
+        let asset = try makeIdentityAsset(device: device, size: 2)
+        let frame = try makeFrame(width: 8, height: 8) { _, _ in SIMD3(0.2, 0.4, 0.6) }
+        let unexpected = expectation(description: "older failure after newer success")
+        unexpected.isInverted = true
+        renderer.rejectionHandler = { _, _ in unexpected.fulfill() }
+        renderer.activate(asset)
+        renderer.consume(frame)
+        let olderCommandID = renderer.makeCommandIDForTesting()
+        let newerCommandID = renderer.makeCommandIDForTesting()
+
+        renderer.simulateCommandSuccessForTesting(asset: asset, commandID: newerCommandID)
+        renderer.simulateCommandFailureForTesting(
+            reason: "older failure", asset: asset, commandID: olderCommandID
+        )
+
+        XCTAssertNil(renderer.currentGPURejectionForTesting())
+        XCTAssertTrue(renderer.hasLatestFrameForTesting())
+        wait(for: [unexpected], timeout: 0.2)
     }
 
     func testOldCommandRetainsFrameAndAssetAcrossActivationAndModelRelease() throws {
@@ -544,7 +595,7 @@ final class MetalPreviewRendererTests: XCTestCase {
     }
 
     @MainActor
-    func testValidFrameRecoveryIsMainActorDeduplicatedAndStaleRecoveryIsCancelled() throws {
+    func testGPURecoveryIsMainActorDeduplicatedAndStaleRecoveryIsCancelled() throws {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let renderer = try MetalPreviewRenderer(device: device)
         let asset = try makeIdentityAsset(device: device, size: 2)
@@ -552,8 +603,8 @@ final class MetalPreviewRendererTests: XCTestCase {
         renderer.activate(asset)
         renderer.consume(frame)
         var recoveryCount = 0
-        let recovered = expectation(description: "one main-thread valid-frame recovery")
-        let unexpected = expectation(description: "stale or duplicate valid-frame recovery")
+        let recovered = expectation(description: "one main-thread GPU success recovery")
+        let unexpected = expectation(description: "stale or duplicate GPU success recovery")
         unexpected.isInverted = true
         renderer.validFrameHandler = { _ in
             XCTAssertTrue(Thread.isMainThread)
@@ -565,18 +616,27 @@ final class MetalPreviewRendererTests: XCTestCase {
             }
         }
 
-        let firstFailure = renderer.currentGenerationForTesting()
-        renderer.simulateCommandFailureForTesting(reason: "first rejection", generation: firstFailure)
+        let firstFailure = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandFailureForTesting(
+            reason: "first rejection", asset: asset, commandID: firstFailure
+        )
         renderer.consume(frame)
         renderer.consume(frame)
+        XCTAssertNotNil(renderer.currentGPURejectionForTesting())
+        let firstSuccess = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandSuccessForTesting(asset: asset, commandID: firstSuccess)
+        renderer.simulateCommandSuccessForTesting(asset: asset, commandID: firstSuccess)
         let drained = expectation(description: "first recovery main queue drained")
         DispatchQueue.main.async { drained.fulfill() }
         wait(for: [recovered, drained], timeout: 1)
         XCTAssertEqual(recoveryCount, 1)
 
-        let secondFailure = renderer.currentGenerationForTesting()
-        renderer.simulateCommandFailureForTesting(reason: "second rejection", generation: secondFailure)
-        renderer.consume(frame)
+        let secondFailure = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandFailureForTesting(
+            reason: "second rejection", asset: asset, commandID: secondFailure
+        )
+        let secondSuccess = renderer.makeCommandIDForTesting()
+        renderer.simulateCommandSuccessForTesting(asset: asset, commandID: secondSuccess)
         renderer.rejectPreviewFrame(reason: "newer rejection cancels recovery")
         let staleDrained = expectation(description: "stale recovery main queue drained")
         DispatchQueue.main.async { staleDrained.fulfill() }

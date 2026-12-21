@@ -455,25 +455,30 @@ class SourceContractTests(unittest.TestCase):
             "private let previewQueue", "previewQueue.sync", "previewQueue.async",
             "CVMetalTextureCacheFlush(textureCache, 0)", "func flushTextureCache()",
             "private var rejectionStorage", "var rejectionHandler:",
-            "private var generation: UInt64", "commandGeneration == generation",
-            "commands.status == .error", "commands.error != nil",
-            "handleCommandFailure", "lastRejection == reason",
-            "private struct RejectionDelivery", "private var rejectionToken: UInt64",
-            "rejectionToken == delivery.token",
+            "private var generation: UInt64", "private struct GPURejection",
+            "private var inputRejection: InputRejection?", "private var gpuRejection: GPURejection?",
+            "private var nextCommandID: UInt64", "private var lastSuccessfulCommandID: UInt64",
+            "commands.status == .error", "commands.error != nil", "commands.status == .completed",
+            "handleCommandFailure", "handleCommandSuccess", "self.asset === asset",
+            "commandID > lastSuccessfulCommandID", "commandID > rejection.commandID",
+            "lastRejection == reason", "private struct RejectionDelivery",
+            "private var rejectionToken: UInt64", "rejectionToken == delivery.token",
         ]:
             self.assertIn(token, renderer)
+        self.assertNotIn("commandGeneration == generation", renderer)
         consume = renderer[renderer.index("func consume(_ frame:"):]
         consume = consume[:consume.index("private func acceptValidFrame")]
         self.assertIn("acceptValidFrame", consume)
         accept_valid = renderer[renderer.index("private func acceptValidFrame"):]
         accept_valid = accept_valid[:accept_valid.index("func rejectPreviewFrame")]
-        self.assertIn("lastRejection = nil", accept_valid)
-        self.assertIn("rejectionToken += 1", accept_valid)
-        self.assertLess(accept_valid.index("rejectionToken += 1"), accept_valid.index("lastRejection = nil"))
-        self.assertLess(accept_valid.index("lastRejection = nil"), accept_valid.index("lock.unlock()"))
+        self.assertIn("inputRejection = nil", accept_valid)
+        self.assertNotIn("gpuRejection = nil", accept_valid)
+        self.assertNotIn("lastRejection = nil", accept_valid)
         activate_for_delivery = renderer[renderer.index("func activate(_ asset:"):]
         activate_for_delivery = activate_for_delivery[:activate_for_delivery.index("func update(uniforms:")]
         self.assertIn("rejectionToken += 1", activate_for_delivery)
+        self.assertIn("gpuRejection = nil", activate_for_delivery)
+        self.assertNotIn("inputRejection = nil", activate_for_delivery)
         notify = renderer[renderer.index("private func notifyRejection"):]
         notify = notify[:notify.index("func mtkView")]
         self.assertLess(notify.index("rejectionToken == delivery.token"), notify.index("lock.unlock()"))
@@ -483,6 +488,8 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotIn("defaultUniforms", activate)
         snapshot = renderer[renderer.index("private func snapshot()"):]
         snapshot = snapshot[:snapshot.index("private static func defaultUniforms")]
+        self.assertIn("gpuRejection == nil", snapshot)
+        self.assertIn("commandID: nextCommandID", snapshot)
         for field in [
             "grainStrength", "halationStrength", "halationThreshold", "seed", "halationRadius",
         ]:
@@ -496,9 +503,13 @@ class SourceContractTests(unittest.TestCase):
             "testStaleCommandFailureCannotClearNewFrameOrAsset",
             "testRejectionIsDeduplicatedAndHandlerCanReenterRenderer",
             "testQueuedRejectionIsInvalidatedByActivationBeforeMainDelivery",
-            "testQueuedRejectionIsInvalidatedByNewFrameBeforeMainDelivery",
-            "testSameRejectionAfterValidFrameIsDeliveredExactlyOnce",
+            "testQueuedGPURejectionSurvivesNewFrameBeforeMainDelivery",
+            "testSameGPURejectionAcrossNewFramesIsDeliveredExactlyOnce",
             "testQueuedRejectionIsSupersededByNewRejectionBeforeMainDelivery",
+            "testGPURejectionNeedsSuccessFromStrictlyNewerCommand",
+            "testOlderCommandFailureCannotOverrideNewerSuccess",
+            "testGPURecoveryIsMainActorDeduplicatedAndStaleRecoveryIsCancelled",
+            "simulateCommandSuccessForTesting", "currentGPURejectionForTesting",
             "makeCornerLUTValues", "makeSharedEvent", "encodeWaitForEvent",
             "XCTAssertNotEqual(oldCommand.commandBuffer.status, .completed)",
             "flushTextureCacheForTesting", "event.signaledValue = 1",
@@ -596,7 +607,8 @@ class SourceContractTests(unittest.TestCase):
         tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
         name = "testPreviewQualityChangeKeepsShutterSeedsRandomPositiveAndCaptureIsolated"
         self.assertIn(f"func {name}()", tests)
-        body = tests[tests.index(f"func {name}()"):]
+        start = tests.index(f"func {name}()")
+        body = tests[start:tests.index("\n    func ", start + 1)]
         for token in [
             "CameraDrivingSpy()", "PreviewQualityPolicy.resolve(", "PreviewUniforms.make(",
             "Daylight250D.wire(settings: settingsBefore, grainSeed: firstSeed)",
@@ -626,9 +638,12 @@ class SourceContractTests(unittest.TestCase):
             "private(set) var quality: PreviewQuality", "generation &+= 1",
             "self.generation == expected", "self.requestedRecipeID == recipeID",
             "case prepareFailed(recipeID: String, showingRecipeID: String, reason: String)",
-            "activeAsset == nil || inputRejection != nil", "isForeground && !showsNativePreview",
-            "func rejectInput(reason: String)", "func recoverInput()",
-            "func background()", "func foreground()", "deinit", "notificationCenter.removeObserver",
+            "rendererUnavailableReason != nil || activeAsset == nil || inputRejection != nil",
+            "isForeground && !showsNativePreview", "func rejectInput(reason: String)",
+            "func recoverInput()", "reloadHandler: (@Sendable () -> Void)?",
+            "func reloadPreview()", "reloadHandler?()", "var canReloadPreview: Bool",
+            "rendererUnavailableReason: String?", "func background()", "func foreground()",
+            "deinit", "notificationCenter.removeObserver",
             "ProcessInfo.processInfo.thermalStateDidChangeNotification",
             "UIApplication.didReceiveMemoryWarningNotification",
         ]:
@@ -642,23 +657,36 @@ class SourceContractTests(unittest.TestCase):
             "testBackgroundForegroundReloadRejectsStaleGeneration",
             "testSettingsAndQualityNotificationsDoNotReloadOrChangeCaptureWire",
             "testModelDeinitStopsNotificationCallbacks",
+            "testRendererInitializationFailureUsesActualReasonAndNativePreview",
+            "testReloadPreviewUsesNativePreparingAndActivatesNewAssetAfterGPURejection",
+            "renderer?.prepareForReload()", "late old-asset failure",
         ]:
             self.assertIn(token, tests)
         self.assertNotIn("Task.sleep", tests)
 
         app = (HERE / "Sources/App/FilmCameraApp.swift").read_text(encoding="utf-8")
         for token in [
+            "struct CameraPreviewAssembly", "func assembleCameraPreview(",
+            "rendererFactory:", "rendererUnavailableReason: unavailableReason",
             "camera.previewSink = renderer", "renderer.rejectionHandler", "renderer.validFrameHandler",
             "MainActor.assumeIsolated", "previewModel.select(Daylight250D.id)",
             "previewModel.background()", "previewModel.foreground()",
-            "renderer?.setRenderingEnabled(false)", "renderer.flushTextureCache()",
+            "renderer?.setRenderingEnabled(false)", "renderer?.flushTextureCache()",
+            "renderer?.prepareForReload()",
+            "if let model, let camera, let previewModel {", "self.renderer = preview.renderer",
         ]:
             self.assertIn(token, app)
+        assembly = app[app.index("private func assembleCamera()"):]
+        self.assertIn("let engine: EngineClient", assembly)
+        self.assertIn("let preview = assembleCameraPreview(device: engine.metalDevice)", assembly)
+        self.assertNotIn("try MetalPreviewRenderer", assembly)
         screen = (HERE / "Sources/UI/CameraScreen.swift").read_text(encoding="utf-8")
         for token in [
-            "if let asset = previewModel.activeAsset, !previewModel.showsNativePreview",
+            "let renderer: MetalPreviewRenderer?",
+            "if let renderer, let asset = previewModel.activeAsset, !previewModel.showsNativePreview",
             "MetalCameraPreview(", "NativeCameraPreview(session: session, orientationSource: previewOrientation)",
             "PreviewUniforms.make(", "seed: asset.previewSeed", "Text(previewModel.previewMessage)",
+            "if previewModel.canReloadPreview", "previewModel.reloadPreview()",
             "model.shutter(orientation: currentOrientation())",
         ]:
             self.assertIn(token, screen)
@@ -677,6 +705,17 @@ class SourceContractTests(unittest.TestCase):
         self.assertIn("Int.random(in: 1...Int(Int32.max))", camera)
         self.assertNotIn("previewSeed", camera + recipe + engine)
         self.assertIn('spk_render(session, "full"', engine)
+        camera_tests = (HERE / "Tests/CameraViewModelTests.swift").read_text(encoding="utf-8")
+        capture_test = camera_tests[camera_tests.index(
+            "func testPreviewRendererInitializationFailureKeeps12MPCaptureAvailable()"):]
+        for token in [
+            "assembleCameraPreview(", "throw PreviewRendererError.missingLibrary",
+            "XCTAssertNil(preview.renderer)", "XCTAssertTrue(model.ready)",
+            "try await model.shutter(orientation: .portrait)",
+            "XCTAssertEqual(dimensions.width, 4032)", "XCTAssertEqual(dimensions.height, 3024)",
+            "XCTAssertEqual(processor.savedAssetIDs.count, 1)",
+        ]:
+            self.assertIn(token, capture_test)
 
     def test_task7_review2_final_delivery_validation_and_inactive_gate(self):
         model = (HERE / "Sources/Preview/CameraPreviewModel.swift").read_text(encoding="utf-8")
@@ -703,7 +742,7 @@ class SourceContractTests(unittest.TestCase):
         ]:
             self.assertIn(token, app)
         callback = app[app.index("func connectPreviewInputCallbacks"):]
-        callback = callback[:callback.index("@MainActor\nprivate struct CameraRootView")]
+        callback = callback[:callback.index("struct CameraPreviewAssembly")]
         for forbidden in [
             "Task { @MainActor in", "isRejectionDeliveryCurrent", "isValidFrameDeliveryCurrent",
             "previewModel.rejectInput", "previewModel.recoverInput", "renderer.setRenderingEnabled",

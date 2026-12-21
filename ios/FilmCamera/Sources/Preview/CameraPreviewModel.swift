@@ -38,12 +38,13 @@ final class CameraPreviewModel {
     private(set) var isForeground = true
 
     var status: CameraPreviewStatus {
+        if let rendererUnavailableReason { return .nativeFallback(reason: rendererUnavailableReason) }
         if let inputRejection { return .nativeFallback(reason: inputRejection) }
         return contentStatus
     }
 
     var showsNativePreview: Bool {
-        activeAsset == nil || inputRejection != nil
+        rendererUnavailableReason != nil || activeAsset == nil || inputRejection != nil
     }
 
     var metalRendererEnabled: Bool {
@@ -51,6 +52,7 @@ final class CameraPreviewModel {
     }
 
     var previewMessage: String {
+        if let rendererUnavailableReason { return "原生取景：\(rendererUnavailableReason)" }
         if let inputRejection { return "原生取景：\(inputRejection)" }
         switch contentStatus {
         case .idle:
@@ -69,6 +71,14 @@ final class CameraPreviewModel {
         }
     }
 
+    var canReloadPreview: Bool {
+        guard rendererUnavailableReason == nil, isForeground else { return false }
+        if inputRejection != nil { return true }
+        if case .nativeFallback = contentStatus { return true }
+        return false
+    }
+
+    private let rendererUnavailableReason: String?
     private var contentStatus: CameraPreviewStatus = .idle
     private var inputRejection: String?
     private var generation: UInt64 = 0
@@ -82,6 +92,7 @@ final class CameraPreviewModel {
     @ObservationIgnored private let thermalState: @Sendable () -> ProcessInfo.ThermalState
     @ObservationIgnored private let qualityHandler: (@Sendable (PreviewQuality) -> Void)?
     @ObservationIgnored private let memoryWarningHandler: (@Sendable () -> Void)?
+    @ObservationIgnored private let reloadHandler: (@Sendable () -> Void)?
     @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
 
     init(
@@ -93,7 +104,9 @@ final class CameraPreviewModel {
             ProcessInfo.processInfo.thermalState
         },
         qualityHandler: (@Sendable (PreviewQuality) -> Void)? = nil,
-        memoryWarningHandler: (@Sendable () -> Void)? = nil
+        memoryWarningHandler: (@Sendable () -> Void)? = nil,
+        rendererUnavailableReason: String? = nil,
+        reloadHandler: (@Sendable () -> Void)? = nil
     ) {
         self.requestedRecipeID = requestedRecipeID
         self.preparer = preparer
@@ -102,6 +115,8 @@ final class CameraPreviewModel {
         self.thermalState = thermalState
         self.qualityHandler = qualityHandler
         self.memoryWarningHandler = memoryWarningHandler
+        self.rendererUnavailableReason = rendererUnavailableReason
+        self.reloadHandler = reloadHandler
         quality = PreviewQualityPolicy.resolve(
             thermalState: thermalState(),
             memoryWarning: false
@@ -204,6 +219,17 @@ final class CameraPreviewModel {
     func recoverInput() {
         guard inputRejection != nil else { return }
         inputRejection = nil
+    }
+
+    @discardableResult
+    func reloadPreview() -> Task<Void, Never> {
+        guard rendererUnavailableReason == nil else { return Task {} }
+        let recipeID = requestedRecipeID
+        // Reload is an explicit new GPU attempt, not proof that the old command recovered.
+        reloadHandler?()
+        activeAsset = nil
+        inputRejection = nil
+        return select(recipeID)
     }
 
     private func applyThermalState() {

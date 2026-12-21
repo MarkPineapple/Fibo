@@ -6,7 +6,7 @@ struct CameraScreen: View {
     let model: CameraViewModel
     let session: AVCaptureSession
     let previewModel: CameraPreviewModel
-    let renderer: MetalPreviewRenderer
+    let renderer: MetalPreviewRenderer?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var previewOrientation = CameraPreviewOrientationSource()
 
@@ -23,7 +23,7 @@ struct CameraScreen: View {
                 .padding(.horizontal)
                 .frame(minHeight: 44)
 
-                if let asset = previewModel.activeAsset, !previewModel.showsNativePreview {
+                if let renderer, let asset = previewModel.activeAsset, !previewModel.showsNativePreview {
                     MetalCameraPreview(
                         renderer: renderer,
                         asset: asset,
@@ -51,6 +51,13 @@ struct CameraScreen: View {
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .background(.black)
+
+                if previewModel.canReloadPreview {
+                    Button("重新加载预览资源") { previewModel.reloadPreview() }
+                        .font(.footnote)
+                        .foregroundStyle(.white)
+                        .frame(minHeight: 44)
+                }
 
                 ScrollView {
                     VStack(spacing: 8) {
